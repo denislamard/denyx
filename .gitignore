@@ -1,0 +1,31 @@
+# Dossier de build
+/build/
+
+# C / ASM : fichiers générés
+*.o
+*.d
+*.a
+*.elf
+*.bin
+*.map
+*.lst
+
+# Images disque
+*.iso
+*.img
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Secrets
+.env
+*.pem
+*.key
+
+# Éditeurs
+.vscode/
+.idea/
+*.swp
+*~

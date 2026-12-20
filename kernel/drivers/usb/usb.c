@@ -1,0 +1,574 @@
+// kernel/drivers/usb/usb.c : reconnaître ce qui est branché
+//
+// Quand un périphérique apparaît sur un port :
+//   1. remettre le port à zéro, ce qui donne sa vitesse
+//   2. lui faire donner une adresse par le contrôleur
+//   3. lui demander ses « descripteurs » : qui il est, ce qu'il sait faire
+//   4. si c'est un clavier ou un hub, ouvrir le canal par où il nous prévient
+// Un hub a lui-même des ports, et on recommence sur chacun.
+//
+// Au démarrage, ce travail est fait par le thread « main ». Ensuite, chaque
+// contrôleur a son thread, qui dort jusqu'au prochain événement.
+#include "drivers/usb/usb.h"
+#include "arch/x86_64/timer.h"
+#include "drivers/iommu.h"
+#include "drivers/usb/xhci.h"
+#include "lib/kprintf.h"
+#include "lib/memory.h"
+#include "mm/heap.h"
+#include "sync/mutex.h"
+
+#define CLASS_USB       0x0C03          // classe PCI des contrôleurs USB
+#define INTERFACE_XHCI  0x30
+#define MAX_CONTROLLERS 8
+#define VECTOR_USB      (VECTOR_IRQ + 16)       // un numéro par contrôleur
+#define MAX_LEVEL       5               // hubs à la suite, limite de l'USB
+#define MAX_HUB_PORTS   15
+
+// Demandes, voir le chapitre 9 de la norme USB 2. Type 0x80 : le périphérique
+// répond ; 0x20 : propre à sa classe ; 1 : pour une interface ; 3 : pour un port.
+#define GET_STATUS      0
+#define CLEAR_FEATURE   1
+#define SET_FEATURE     3
+#define GET_DESCRIPTOR  6
+#define SET_CONFIGURATION 9
+#define HID_SET_IDLE    10
+#define HID_SET_PROTOCOL 11
+
+enum { DESC_DEVICE = 1, DESC_CONFIGURATION = 2, DESC_STRING = 3, DESC_INTERFACE = 4,
+       DESC_ENDPOINT = 5, DESC_HUB = 0x29 };
+enum { CLASS_HID = 3, CLASS_STORAGE = 8, CLASS_HUB = 9 };
+
+// Les ports d'un hub
+#define HUB_CONNECTED   (1u << 0)
+#define HUB_ENABLED     (1u << 1)
+#define HUB_RESET       (1u << 4)
+#define HUB_LOW_SPEED   (1u << 9)
+#define HUB_HIGH_SPEED  (1u << 10)
+#define FEATURE_RESET   4
+#define FEATURE_POWER   8
+#define FEATURE_CHANGES 16              // de 16 à 20 : ce qui a changé
+
+static struct xhci *controllers[MAX_CONTROLLERS];
+static struct mutex locks[MAX_CONTROLLERS];     // pris par qui se sert du contrôleur
+static int controller_count, old_controllers;
+
+static void check_port(struct xhci *c, struct usb_device *hub, int port);
+
+// ── Les ports, du contrôleur ou d'un hub ──
+static struct usb_port *port_of(struct xhci *c, struct usb_device *hub, int port)
+{
+    return hub ? &hub->ports[port] : &c->ports[port];
+}
+
+// L'état du port d'un hub, ce qui a changé dans les 16 bits du haut
+static uint32_t hub_port_status(struct usb_device *hub, int port)
+{
+    if (usb_request(hub, 0xA3, GET_STATUS, 0, (uint16_t)port, 4) != 4)
+        return 0;
+    return *(uint32_t *)hub->data;
+}
+
+static int port_connected(struct xhci *c, struct usb_device *hub, int port)
+{
+    return hub ? (hub_port_status(hub, port) & HUB_CONNECTED) != 0
+               : xhci_port_connected(c, port);
+}
+
+static int port_enabled(struct xhci *c, struct usb_device *hub, int port)
+{
+    return hub ? (hub_port_status(hub, port) & HUB_ENABLED) != 0
+               : xhci_port_enabled(c, port);
+}
+
+// Oublie ce qui a changé sur un port. Renvoie 1 si c'était un branchement.
+static int port_take_change(struct xhci *c, struct usb_device *hub, int port)
+{
+    if (!hub)
+        return xhci_port_take_change(c, port);
+    uint32_t changes = hub_port_status(hub, port) >> 16;
+    for (int i = 0; i < 5; i++)
+        if (changes >> i & 1)
+            usb_request(hub, 0x23, CLEAR_FEATURE, (uint16_t)(FEATURE_CHANGES + i),
+                        (uint16_t)port, 0);
+    return changes & 1;
+}
+
+// Renvoie la vitesse du périphérique, ou 0
+static int port_reset(struct xhci *c, struct usb_device *hub, int port)
+{
+    if (!hub)
+        return xhci_port_reset(c, port);
+    uint32_t v = 0;
+    usb_request(hub, 0x23, SET_FEATURE, FEATURE_RESET, (uint16_t)port, 0);
+    for (int ms = 0; ms < 500; ms += 20) {
+        thread_sleep_ms(20);
+        v = hub_port_status(hub, port);
+        if (!(v & HUB_RESET) && v & HUB_ENABLED)
+            break;
+    }
+    thread_sleep_ms(10);
+    port_take_change(c, hub, port);
+    if (!(v & HUB_ENABLED))
+        return 0;
+    return v & HUB_LOW_SPEED ? SPEED_LOW : v & HUB_HIGH_SPEED ? SPEED_HIGH : SPEED_FULL;
+}
+
+// ── Les descripteurs ──
+static int get_descriptor(struct usb_device *d, int type, int n, int language, int length)
+{
+    return usb_request(d, 0x80, GET_DESCRIPTOR, (uint16_t)(type << 8 | n),
+                       (uint16_t)language, (uint16_t)length);
+}
+
+// Le nom donné par le fabricant, en UTF-16. On ne garde que l'ASCII.
+static void read_name(struct usb_device *d, int n)
+{
+    if (!n || get_descriptor(d, DESC_STRING, 0, 0, 255) < 4)
+        return;
+    int language = d->data[2] | d->data[3] << 8;
+    int length = get_descriptor(d, DESC_STRING, n, language, 255), at = 0;
+    if (length > d->data[0])
+        length = d->data[0];
+    for (int i = 2; i + 1 < length && at < (int)sizeof(d->name) - 1; i += 2) {
+        uint32_t c = d->data[i] | (uint32_t)d->data[i + 1] << 8;
+        d->name[at++] = c >= ' ' && c < 127 ? (char)c : '?';
+    }
+    while (at > 0 && d->name[at - 1] == ' ')
+        at--;
+    d->name[at] = 0;
+}
+
+// L'intervalle entre deux lectures, sous la forme 2^n x 0.125 ms
+static int channel_interval(int speed, int value)
+{
+    if (speed >= SPEED_HIGH)            // déjà sous cette forme, à partir de 1
+        return value < 1 ? 0 : value > 16 ? 15 : value - 1;
+    int n = 3;                          // sinon en millisecondes
+    while (n < 10 && 2 << n <= value * 8)
+        n++;
+    return n;
+}
+
+// Parcourt la configuration : des interfaces, suivies chacune de leurs canaux.
+// Choisit le canal d'arrivée du clavier ou du hub. Renvoie le numéro de
+// l'interface, ou -1.
+static int choose_interface(struct usb_device *d, const uint8_t *config, int length)
+{
+    int interface = -1, wanted = 0;
+    for (int at = 0; at + 2 <= length && config[at] >= 2; at += config[at]) {
+        const uint8_t *p = config + at;
+        if (at + p[0] > length)
+            break;
+        if (p[1] == DESC_INTERFACE && p[0] >= 9) {
+            int class = p[5];
+            if (!d->class)
+                d->class = class;
+            // HID, sous-classe 1, protocole 1 : un clavier qui sait envoyer les
+            // rapports simples prévus pour les firmwares
+            int keyboard = class == CLASS_HID && p[6] == 1 && p[7] == 1;
+            wanted = p[3] == 0 && (keyboard || class == CLASS_HUB);
+            if (wanted) {
+                interface = p[2];
+                d->is_keyboard = keyboard;
+            }
+        } else if (p[1] == DESC_ENDPOINT && p[0] >= 7 && wanted
+                   && p[2] & 0x80 && (p[3] & 3) == 3) {     // arrivée, interruption
+            int size = p[4] | p[5] << 8;
+            d->endpoint = p[2] & 15;
+            d->packet_size = size & 0x7FF;
+            d->burst = d->speed == SPEED_HIGH ? size >> 11 & 3 : 0;
+            d->interval = channel_interval(d->speed, p[6]);
+            return interface;
+        }
+    }
+    d->is_keyboard = 0;
+    return -1;
+}
+
+// ── Claviers et hubs ──
+static int device_problem(struct usb_device *d, const char *problem, int code)
+{
+    d->problem = problem;
+    d->problem_code = code;
+    return 0;
+}
+
+static int open_channel(struct usb_device *d)
+{
+    int code = xhci_configure(d);
+    if (code != CODE_SUCCESS) {
+        d->endpoint = 0;
+        return device_problem(d, "the controller refuses its channel", code);
+    }
+    return 1;
+}
+
+static void start_keyboard(struct usb_device *d, int interface)
+{
+    if (d->packet_size > USB_DATA_SIZE || !open_channel(d))
+        return;
+    // Rapports simples, et seulement quand une touche change. Certains claviers
+    // refusent ces demandes parce qu'ils font déjà ainsi.
+    usb_request(d, 0x21, HID_SET_PROTOCOL, 0, (uint16_t)interface, 0);
+    usb_request(d, 0x21, HID_SET_IDLE, 0, (uint16_t)interface, 0);
+    xhci_listen(d);
+}
+
+static void start_hub(struct usb_device *d)
+{
+    if (usb_request(d, 0xA0, GET_DESCRIPTOR, DESC_HUB << 8, 0, 9) < 7) {
+        device_problem(d, "does not describe its ports", d->transfer_code);
+        return;
+    }
+    int count = d->data[2], power_ms = d->data[5] * 2;
+    d->think_time = d->data[3] >> 5 & 3;
+    d->port_count = count > MAX_HUB_PORTS ? MAX_HUB_PORTS : count;
+    size_t size = (size_t)(d->port_count + 1) * sizeof(*d->ports);
+    d->ports = kmalloc(size);
+    if (!d->ports) {
+        d->port_count = 0;
+        device_problem(d, "out of memory", 0);
+        return;
+    }
+    memset(d->ports, 0, size);
+    if (!open_channel(d)) {
+        d->port_count = 0;
+        return;
+    }
+    for (int p = 1; p <= d->port_count; p++)
+        usb_request(d, 0x23, SET_FEATURE, FEATURE_POWER, (uint16_t)p, 0);
+    thread_sleep_ms((uint32_t)power_ms + 150);
+    xhci_listen(d);
+    for (int p = 1; p <= d->port_count; p++)
+        check_port(d->controller, d, p);
+}
+
+// Appelée par xhci.c, pendant qu'il traite les événements : ne rien demander au
+// contrôleur ici, seulement noter
+void usb_receive(struct usb_device *d, int length)
+{
+    if (d->is_keyboard)
+        usb_keyboard_receive(&d->keyboard, d->channel_data, length);
+    else                                // un hub : un bit par port qui a changé
+        for (int p = 1; p <= d->port_count && p / 8 < length; p++)
+            if (d->channel_data[p / 8] >> (p % 8) & 1)
+                d->ports[p].changed = 1;
+}
+
+// ── Arrivées et départs ──
+static void remove_device(struct usb_device *d)
+{
+    for (int p = 1; p <= d->port_count; p++)
+        if (d->ports[p].device)
+            remove_device(d->ports[p].device);
+    xhci_forget_device(d);
+    if (d->is_keyboard)
+        usb_keyboard_release(&d->keyboard);
+    kfree(d->ports);
+    kfree(d);
+}
+
+static int add_failed(struct usb_port *place, const char *problem, int code)
+{
+    place->problem = problem;
+    place->code = code;
+    return 0;
+}
+
+// Un essai pour reconnaître ce qui est sur ce port
+static int add_device(struct xhci *c, struct usb_device *hub, int port)
+{
+    struct usb_port *place = port_of(c, hub, port);
+    int speed = port_reset(c, hub, port);
+    if (!speed)
+        return add_failed(place, "the port does not start", 0);
+
+    struct usb_device *d = kmalloc(sizeof(*d));
+    if (!d)
+        return add_failed(place, "out of memory", 0);
+    memset(d, 0, sizeof(*d));
+    d->controller = c;
+    d->hub = hub;
+    d->port = port;
+    d->speed = speed;
+    d->root_port = port;
+    if (hub) {
+        d->root_port = hub->root_port;
+        d->level = hub->level + 1;
+        d->route = hub->route | (uint32_t)port << (4 * hub->level);
+        if (speed < SPEED_HIGH) {
+            int here = hub->speed == SPEED_HIGH;
+            d->translator_slot = here ? hub->slot : hub->translator_slot;
+            d->translator_port = here ? port : hub->translator_port;
+        }
+    }
+
+    const char *problem = "does not accept an address";
+    int code = xhci_add_device(d);
+    if (code == CODE_SUCCESS) {
+        thread_sleep_ms(10);
+        // Les 8 premiers octets donnent la taille des paquets de commande, que
+        // seuls les périphériques à 12 Mbit/s peuvent choisir
+        problem = "does not describe itself";
+        int ok = get_descriptor(d, DESC_DEVICE, 0, 0, 8) == 8;
+        if (ok && speed == SPEED_FULL && d->data[7] > 8)
+            ok = xhci_set_packet_size(d, d->data[7]) == CODE_SUCCESS;
+        if (ok && get_descriptor(d, DESC_DEVICE, 0, 0, 18) == 18)
+            problem = 0;
+        code = d->transfer_code;
+    }
+    if (problem) {
+        remove_device(d);
+        return add_failed(place, problem, code);
+    }
+    place->device = d;
+    place->problem = 0;
+    d->class = d->data[4];
+    d->vendor = (uint16_t)(d->data[8] | d->data[9] << 8);
+    d->product = (uint16_t)(d->data[10] | d->data[11] << 8);
+    read_name(d, d->data[15]);
+
+    // La configuration : d'abord sa taille, puis le tout
+    if (get_descriptor(d, DESC_CONFIGURATION, 0, 0, 9) != 9)
+        return device_problem(d, "does not describe its configuration", d->transfer_code);
+    int total = d->data[2] | d->data[3] << 8, number = d->data[5];
+    int length = get_descriptor(d, DESC_CONFIGURATION, 0, 0,
+                                total > USB_DATA_SIZE ? USB_DATA_SIZE : total);
+    int interface = choose_interface(d, d->data, length);
+    // Les hubs USB 3 ont aussi une moitié USB 2, la seule utile à un clavier
+    if (interface < 0 || (d->class == CLASS_HUB && speed >= SPEED_SUPER)) {
+        d->endpoint = 0;
+        return 1;
+    }
+    if (usb_request(d, 0x00, SET_CONFIGURATION, (uint16_t)number, 0, 0) < 0)
+        return device_problem(d, "refuses its configuration", d->transfer_code);
+    if (d->is_keyboard)
+        start_keyboard(d, interface);
+    else if (d->level < MAX_LEVEL)
+        start_hub(d);
+    else
+        device_problem(d, "too many hubs in a row", 0);
+    return 1;
+}
+
+// Regarde un port qui a changé, et agit en conséquence
+static void check_port(struct xhci *c, struct usb_device *hub, int port)
+{
+    struct usb_port *place = port_of(c, hub, port);
+    place->changed = 0;
+    int replugged = port_take_change(c, hub, port);
+    int connected = port_connected(c, hub, port);
+
+    if (place->device && (!connected || replugged || !port_enabled(c, hub, port))) {
+        remove_device(place->device);
+        place->device = 0;
+        replugged = 1;
+    }
+    if (!connected) {
+        place->problem = 0;
+        return;
+    }
+    // Déjà reconnu, ou déjà essayé en vain
+    if (place->device || (place->problem && !replugged))
+        return;
+
+    // Le contact tremble un peu au branchement : attendre qu'il soit stable
+    thread_sleep_ms(100);
+    for (int attempt = 0; attempt < 3 && !place->device; attempt++) {
+        if (c->problem || !port_connected(c, hub, port))
+            return;
+        if (attempt)
+            thread_sleep_ms((uint32_t)attempt * 200);
+        add_device(c, hub, port);
+    }
+}
+
+// Regarde tous les ports signalés sous ce hub (0 : ceux du contrôleur), et fait
+// repartir les canaux en erreur. Renvoie 1 s'il y avait du travail.
+static int check_tree(struct xhci *c, struct usb_device *hub)
+{
+    int count = hub ? hub->port_count : c->port_count, worked = 0;
+    for (int p = 1; p <= count; p++) {
+        struct usb_port *place = port_of(c, hub, p);
+        if (place->changed) {
+            check_port(c, hub, p);
+            worked = 1;
+        }
+        struct usb_device *d = place->device;
+        if (!d)
+            continue;
+        if (d->channel_broken) {
+            // Souvent, c'est qu'on vient de le débrancher : le port le dira
+            d->channel_broken = 0;
+            if (++d->channel_errors > 5 || !xhci_restart_channel(d))
+                device_problem(d, "its channel stopped working", d->transfer_code);
+            worked = 1;
+        }
+        if (d->is_keyboard)
+            usb_keyboard_repeat(&d->keyboard);
+        worked |= check_tree(c, d);
+    }
+    return worked;
+}
+
+static int count_keyboards(const struct usb_port *ports, int count)
+{
+    int n = 0;
+    for (int p = 1; p <= count; p++) {
+        const struct usb_device *d = ports[p].device;
+        if (d)
+            n += (d->is_keyboard && !d->problem) + count_keyboards(d->ports, d->port_count);
+    }
+    return n;
+}
+
+static void serve(void *argument)
+{
+    int n = (int)(uint64_t)argument;
+    struct xhci *c = controllers[n];
+    for (;;) {
+        mutex_lock(&locks[n]);
+        while (!c->problem && check_tree(c, 0))
+            ;
+        mutex_unlock(&locks[n]);
+        if (c->problem)
+            return;
+        // Sans clavier, l'interruption suffit. Avec un clavier, il faut aussi
+        // revenir souvent : une touche est peut-être à répéter.
+        xhci_wait(c, count_keyboards(c->ports, c->port_count) ? 10 : 500);
+    }
+}
+
+// ── L'affichage ──
+static const char *kind(const struct usb_device *d)
+{
+    return d->is_keyboard ? "keyboard" : d->class == CLASS_HUB ? "hub"
+         : d->class == CLASS_STORAGE ? "storage, not used yet" : "not used";
+}
+
+static void print_ports(const struct usb_port *ports, int count, int indent)
+{
+    static const char *speeds[] = { "?", "12 Mbit/s", "1.5 Mbit/s", "480 Mbit/s" };
+    for (int p = 1; p <= count; p++) {
+        const struct usb_device *d = ports[p].device;
+        if (!d && !ports[p].problem)
+            continue;
+        for (int i = 0; i < indent; i++)
+            kprintf(" ");
+        kprintf("port %d: ", p);
+        if (!d) {
+            kprintf("NOT RECOGNIZED, %s (code %d)\n", ports[p].problem, ports[p].code);
+            continue;
+        }
+        kprintf("%s %04x:%04x, %s, %s", d->name[0] ? d->name : "device", d->vendor,
+                d->product, d->speed < SPEED_SUPER ? speeds[d->speed] : "USB 3", kind(d));
+        if (d->problem)
+            kprintf(", PROBLEM: %s (code %d)", d->problem, d->problem_code);
+        kprintf("\n");
+        print_ports(d->ports, d->port_count, indent + 2);
+    }
+}
+
+static void print_controller(const struct xhci *c)
+{
+    kprintf("  controller %04x:%04x at %02x:%02x.%d: ", c->pci.vendor, c->pci.device,
+            c->pci.bus, c->pci.slot, c->pci.function);
+    if (c->version)
+        kprintf("xHCI %x.%02x, %d ports, ", c->version >> 8, c->version & 0xFF, c->port_count);
+    if (c->problem)
+        kprintf("NOT WORKING, %s (0x%x)\n", c->problem, c->problem_value);
+    else
+        kprintf("%s\n", c->interrupts_seen ? "interrupt received"
+                                           : "no interrupt, checked 100 times per second");
+    if (c->ports)
+        print_ports(c->ports, c->port_count, 4);
+}
+
+void usb_print(void)
+{
+    for (int i = 0; i < controller_count; i++) {
+        mutex_lock(&locks[i]);
+        print_controller(controllers[i]);
+        mutex_unlock(&locks[i]);
+    }
+    if (old_controllers)
+        kprintf("  %d older controllers (USB 1 or 2), not supported\n", old_controllers);
+    if (!controller_count)
+        kprintf("  no xHCI controller found\n");
+}
+
+int usb_keyboard_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < controller_count; i++) {
+        mutex_lock(&locks[i]);
+        if (!controllers[i]->problem)
+            n += count_keyboards(controllers[i]->ports, controllers[i]->port_count);
+        mutex_unlock(&locks[i]);
+    }
+    return n;
+}
+
+// ── Le démarrage ──
+static void on_interrupt(struct interrupt_frame *f)
+{
+    xhci_interrupt(controllers[f->vector - VECTOR_USB]);
+}
+
+static void found(const struct pci_device *d)
+{
+    if (d->class >> 8 != CLASS_USB)
+        return;
+    int interface = d->class & 0xFF;
+    if (interface < INTERFACE_XHCI)
+        old_controllers++;
+    if (interface != INTERFACE_XHCI || controller_count == MAX_CONTROLLERS)
+        return;
+    struct xhci *c = kmalloc(sizeof(*c));
+    if (!c)
+        return;
+    memset(c, 0, sizeof(*c));
+    c->pci = *d;
+    controllers[controller_count++] = c;
+}
+
+// Après la mise en marche, les périphériques apparaissent peu à peu. On attend
+// que plus rien ne bouge depuis 300 ms, pendant 1,5 s au plus.
+static void wait_for_ports(struct xhci *c)
+{
+    int before = 0;
+    for (int ms = 0, quiet = 0; ms < 1500 && quiet < 300; ms += 50, quiet += 50) {
+        xhci_wait(c, 0);
+        thread_sleep_ms(50);
+        int now = 0;
+        for (int p = 1; p <= c->port_count; p++)
+            now += xhci_port_connected(c, p) != 0;
+        if (now != before)
+            quiet = 0;
+        before = now;
+    }
+}
+
+int usb_init(void)
+{
+    int working = 0, units = iommu_turn_off();
+    if (units)
+        kprintf("  memory protection left on by the firmware: turned off (%d units)\n", units);
+    pci_scan(found);
+    for (int i = 0; i < controller_count; i++) {
+        struct xhci *c = controllers[i];
+        if (!xhci_start(c, VECTOR_USB + i, on_interrupt))
+            continue;
+        wait_for_ports(c);
+        for (int p = 1; p <= c->port_count; p++)
+            check_port(c, 0, p);
+        xhci_wait(c, 0);
+        if (c->problem)
+            continue;
+        working++;
+        thread_create("usb", serve, (void *)(uint64_t)i);
+    }
+    usb_print();
+    return working;
+}
