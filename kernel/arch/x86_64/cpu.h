@@ -23,6 +23,13 @@ static inline void outw(uint16_t port, uint16_t v)
     __asm__ volatile ("outw %0, %1" : : "a"(v), "Nd"(port));
 }
 
+static inline uint16_t inw(uint16_t port)
+{
+    uint16_t v;
+    __asm__ volatile ("inw %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
 static inline void outl(uint16_t port, uint32_t v)
 {
     __asm__ volatile ("outl %0, %1" : : "a"(v), "Nd"(port));
@@ -36,6 +43,8 @@ static inline uint32_t inl(uint16_t port)
 }
 
 // Les MSR : registres de réglage du processeur, désignés par un numéro
+#define MSR_PAT 0x277           // les types de cache au choix d'une page (voir vmm.c)
+
 static inline uint64_t rdmsr(uint32_t msr)
 {
     uint32_t low, high;
@@ -69,7 +78,19 @@ static inline void write_cr3(uint64_t v)
     __asm__ volatile ("mov %0, %%cr3" : : "r"(v) : "memory");
 }
 
-// CR4 : des options du processeur, une par bit
+// CR0 et CR4 : des options du processeur, une par bit (voir user_mode.c)
+static inline uint64_t read_cr0(void)
+{
+    uint64_t v;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(v));
+    return v;
+}
+
+static inline void write_cr0(uint64_t v)
+{
+    __asm__ volatile ("mov %0, %%cr0" : : "r"(v) : "memory");
+}
+
 #define CR4_PGE (1ull << 7)             // pages globales
 
 static inline uint64_t read_cr4(void)
@@ -127,6 +148,11 @@ static inline void cpu_pause(void)
 static inline void interrupts_enable(void)
 {
     __asm__ volatile ("sti");
+}
+
+static inline void interrupts_disable(void)
+{
+    __asm__ volatile ("cli");
 }
 
 // Dort jusqu'à la prochaine interruption

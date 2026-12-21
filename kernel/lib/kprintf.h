@@ -1,11 +1,28 @@
 // kernel/lib/kprintf.h : le printf du noyau (écran + port série)
+//
+// Le texte va à la console du programme en cours, ou à la première pour le noyau
+// lui-même. Le port série reçoit la première console et celle qui est affichée.
 #ifndef KPRINTF_H
 #define KPRINTF_H
+
+#include <stddef.h>
 
 // Formats : %s %c %d %u %x %p %%, avec l pour 64 bits (%ld %lu %lx), une
 // largeur (%8u), des zéros devant (%016lx) ou un alignement à gauche (%-10s).
 // L'attribut demande à gcc de vérifier les arguments, comme pour printf.
 __attribute__((format(printf, 1, 2))) void kprintf(const char *format, ...);
+
+// Même chose dans un texte de `size` octets, coupé s'il est trop long. Renvoie
+// sa longueur, sans le 0 final.
+__attribute__((format(printf, 3, 4)))
+int format_text(char *text, int size, const char *format, ...);
+
+// Affiche des octets tels quels, zéros compris, sur la console de ce numéro. Avec
+// draw à 0, ils n'apparaîtront à l'écran qu'à l'appel suivant.
+void kprint_bytes(int console, const char *bytes, size_t count, int draw);
+
+// Affiche une autre console. Utilisable dans une interruption.
+void kprint_show_console(int console);
 
 // Erreur dont on ne peut pas se remettre : message en rouge, puis arrêt
 __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *format, ...);

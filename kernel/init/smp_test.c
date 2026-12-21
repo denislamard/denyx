@@ -59,7 +59,7 @@ static void print(int number)
 void smp_test(void)
 {
     char option[8];
-    if (!fw_cfg_read("opt/osfi/smptest", option, sizeof(option)))
+    if (!fw_cfg_read("opt/denyx/smptest", option, sizeof(option)))
         return;
     kprintf("\nsmp test\n");
     run_threads(cpu_online_count, print);

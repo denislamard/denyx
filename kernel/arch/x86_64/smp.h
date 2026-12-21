@@ -12,6 +12,8 @@ struct thread;
 // Ce que chaque processeur possède en propre
 struct cpu {
     struct cpu *self;               // doit rester en premier, voir this_cpu
+    uint64_t user_rsp;              // ces deux-là servent à entry.asm, qui
+    uint64_t kernel_rsp;            // connaît leur position : 8 et 16
     uint32_t number;                // le nôtre : 0, 1, 2... (0 = le BSP)
     uint32_t apic_id;               // celui du matériel, avec des trous
     int online;                     // réveillé et prêt
@@ -22,7 +24,7 @@ struct cpu {
     int slice;                      // battements restants pour le thread
     int need_switch;                // changer de thread dès que possible
 
-    uint64_t gdt[5];
+    uint64_t gdt[7];
     struct tss tss;
 };
 
@@ -53,7 +55,7 @@ int smp_start_others(void);
 // s'appellent l'un l'autre doivent pouvoir se répondre.
 void smp_call_all(void (*function)(void *), void *argument);
 
-// Arrête tous les autres, quand le noyau plante
+// Arrête tous les autres pour de bon, quand le noyau plante ou pour éteindre
 void smp_stop_others(void);
 
 #endif

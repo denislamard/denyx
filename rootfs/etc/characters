@@ -1,0 +1,19 @@
+Languages
+  Français   Voilà l'été, où le cœur brûle… « ça marche » à 25 €
+  Deutsch    Größe, Übung, Äpfel          Español    ¿Qué pasó, señor?
+  Polski     zażółć gęślą jaźń            Čeština    příliš žluťoučký kůň
+  Türkçe     ığüşöç İĞÜŞÖÇ                Magyar     árvíztűrő tükörfúrógép
+  Ελληνικά   Καλημέρα κόσμε               Русский    Привет, мир!
+
+Symbols
+  → ← ↑ ↓ ↔ ≤ ≥ ≠ ≈ ∞ √ ° µ ½ ♥ ♦ ♣ ♠ ☺ ♪      not in the font: 漢字
+
+Frames
+  ┌──────────┬──────────┐  ╔══════════╗
+  │ simple   │ frame    │  ║ double   ║  ░░▒▒▓▓██
+  └──────────┴──────────┘  ╚══════════╝
+
+Colors and styles
+  [30m████[0m [31m████[0m [32m████[0m [33m████[0m [34m████[0m [35m████[0m [36m████[0m [37m████[0m 
+  [90m████[0m [91m████[0m [92m████[0m [93m████[0m [94m████[0m [95m████[0m [96m████[0m [97m████[0m 
+  normal  [1mbold[0m  [4munderlined[0m  [7mreversed[0m  [1;33;44m bold yellow on blue [0m

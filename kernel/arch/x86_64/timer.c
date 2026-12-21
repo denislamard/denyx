@@ -10,6 +10,7 @@
 #include "drivers/clock.h"
 #include "lib/kprintf.h"
 #include "lib/units.h"
+#include "proc/process.h"
 #include "sched/scheduler.h"
 
 #define MEASURE_MS 50
@@ -22,6 +23,8 @@ static void on_tick(struct interrupt_frame *f)
     (void)f;
     struct cpu *cpu = this_cpu();
     __atomic_store_n(&cpu->ticks, cpu->ticks + 1, __ATOMIC_RELAXED);
+    if (cpu->number == 0)
+        signal_tick();
     sched_tick();
 }
 

@@ -1,4 +1,4 @@
-// boot/main.c : le chargeur UEFI d'os-fi (BOOTX64.EFI)
+// boot/main.c : le chargeur UEFI de denyx (BOOTX64.EFI)
 //
 // À l'allumage, le firmware UEFI cherche sur la partition EFI (en FAT) le
 // fichier \EFI\BOOT\BOOTX64.EFI, le charge en mémoire et appelle efi_main.
@@ -7,6 +7,7 @@
 // Notre travail : utiliser les services du firmware pour tout préparer, puis
 // le congédier et donner la machine au noyau.
 #include "loader.h"
+#include "version.h"
 
 #define KERNEL_PATH u"\\OSFI\\KERNEL.ELF"
 #define STACK_PAGES 16                     // 64 Ko
@@ -29,7 +30,7 @@ EFI_STATUS efi_main(EFI_HANDLE handle, EFI_SYSTEM_TABLE *systab)
     bs->SetWatchdogTimer(0, 0, 0, NULL);
 
     st->ConOut->ClearScreen(st->ConOut);
-    print(u"os-fi: UEFI loader\r\nfirmware: ");
+    print(u"denyx " DENYX_VERSION u": UEFI loader\r\nfirmware: ");
     print(st->FirmwareVendor);
     print(u"\r\n");
 

@@ -136,7 +136,7 @@ static void test_spaces(void)
 void memory_test(void)
 {
     char option[8];
-    if (!fw_cfg_read("opt/osfi/memtest", option, sizeof(option)))
+    if (!fw_cfg_read("opt/denyx/memtest", option, sizeof(option)))
         return;
     kprintf("\nmemory test\n");
     test_heap();

@@ -1,8 +1,8 @@
 // kernel/mm/vmm.h : les adresses virtuelles (Virtual Memory Manager)
 //
 // L'espace d'adressage, une fois vmm_init passé :
-//   0x0000000000000000  les programmes (rien pour l'instant : un pointeur nul
-//                       provoque une faute)
+//   0x0000000000000000  le programme en cours (proc/process.h). La page 0 reste
+//                       vide : un pointeur nul provoque une faute
 //   0xFFFF800000000000  DIRECT_BASE : toute la mémoire physique, à la suite
 //   0xFFFFFE0000000000  DEVICES_BASE : les registres des périphériques
 //   0xFFFFFF0000000000  STACKS_BASE : les piles du noyau
@@ -42,6 +42,8 @@ static inline uint64_t virt_to_phys(const void *virt)
 // chargeur, qui s'y trouve.
 void vmm_init(const struct boot_info *bi);
 void vmm_drop_identity(void);
+// Sur chaque processeur, avant de se servir des tables du noyau
+void vmm_init_cpu(void);
 
 // Rend accessible une zone physique (table du firmware...) si elle ne l'est pas déjà, et renvoie son adresse virtuelle
 void *vmm_map_physical(uint64_t phys, uint64_t size);
@@ -51,7 +53,7 @@ void *vmm_map_physical(uint64_t phys, uint64_t size);
 // À demander une seule fois par périphérique. Ne pas utiliser virt_to_phys dessus.
 volatile void *vmm_map_device(uint64_t phys, uint64_t size);
 
-// Une nouvelle pile pour le noyau. Renvoie son sommet.
+// Une nouvelle pile pour le noyau. Renvoie son sommet, ou 0 sans mémoire.
 uint64_t vmm_new_stack(void);
 void vmm_free_stack(uint64_t top);
 int vmm_is_stack_guard(uint64_t virt);
@@ -71,5 +73,19 @@ int vmm_map(uint64_t space, uint64_t virt, uint64_t phys, int rights);
 // Retire la page, et renvoie l'adresse physique qu'elle désignait. Au
 // retour, tous les processeurs l'ont oubliée : on peut réutiliser la page.
 uint64_t vmm_unmap(uint64_t space, uint64_t virt);
+
+// Pour l'espace d'un programme, dont un seul thread se sert :
+// la page physique derrière `virt` et ses droits (MAP_...), ou 0
+uint64_t vmm_find(uint64_t space, uint64_t virt, int *rights);
+// Les fonctions suivantes sont pour le thread qui est dans cet espace :
+// Un nouvel espace avec les mêmes pages, en lecture seule dans les deux. 0 = plus de
+// mémoire.
+uint64_t vmm_share_space(uint64_t space);
+// Change la page physique et les droits d'une page déjà présente
+void vmm_set_page(uint64_t space, uint64_t virt, uint64_t phys, int rights);
+// Change les droits des pages présentes de cette zone
+void vmm_protect(uint64_t space, uint64_t start, uint64_t end, int rights);
+// Rend les pages de cette zone, s'il y en a, et renvoie leur nombre
+uint64_t vmm_clear(uint64_t space, uint64_t start, uint64_t end);
 
 #endif

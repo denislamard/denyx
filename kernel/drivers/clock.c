@@ -50,6 +50,14 @@ static uint32_t read_acpi_timer(void)
 }
 
 static uint32_t (*read_counter)(void);
+static uint64_t cycles_per_us = 1, boot_cycles;
+
+static uint64_t cycles(void)
+{
+    uint32_t low, high;
+    __asm__ volatile ("rdtsc" : "=a"(low), "=d"(high));
+    return (uint64_t)high << 32 | low;
+}
 
 // Une horloge annoncée peut être arrêtée : on vérifie qu'elle avance
 static int is_running(void)
@@ -101,7 +109,20 @@ int clock_init(void)
     kprintf("  reference clock: %s, ", name);
     print_frequency(frequency);
     kprintf("\n");
+    // Le compteur du processeur (TSC) avance à chaque cycle, et se lit d'une seule
+    // instruction : on mesure sa vitesse une fois, et il sert ensuite de chronomètre
+    uint64_t start = cycles();
+    clock_wait_ms(20);
+    cycles_per_us = (cycles() - start) / 20000;
+    if (!cycles_per_us)
+        cycles_per_us = 1;
+    boot_cycles = start;
     return 1;
+}
+
+uint64_t clock_us(void)
+{
+    return (cycles() - boot_cycles) / cycles_per_us;
 }
 
 // On additionne les écarts entre deux lectures : c'est juste même quand le

@@ -1,4 +1,4 @@
-# Plan du noyau d'os-fi
+# Plan du noyau de denyx
 
 Un noyau de type Unix, simple, qui démarre en UEFI. Ce plan fixe les briques,
 leur ordre et la façon de savoir que chacune marche.
@@ -31,12 +31,12 @@ Chaque couche s'appuie sur celle du dessous.
 │ 6. PROCESSUS             │ 5. FICHIERS                   │
 │  fork/exec (ELF)         │  descripteurs (fd)            │
 │  wait/exit, signaux      │  VFS : open/read/write        │
-│  pipes                   │  ramdisk · devfs · procfs     │
+│  pipes                   │  ext2 · tmpfs · devfs · procfs│
 ├──────────────────────────┼───────────────────────────────┤
 │ 4. ORDONNANCEUR          │ PILOTES                       │
 │  threads, context_switch │  console · timer · clavier    │
-│  round-robin, verrous    │  (plus tard : USB, disques,   │
-│  files d'attente (sleep) │   réseau)                     │
+│  round-robin, verrous    │  USB (clavier, clé)           │
+│  files d'attente (sleep) │  (plus tard : disques, réseau)│
 ├──────────────────────────┴───────────────────────────────┤
 │ 3. MÉMOIRE                                               │
 │  PMM : pages physiques (depuis la carte mémoire UEFI)    │
@@ -57,36 +57,32 @@ Chaque couche s'appuie sur celle du dessous.
 
 ## Tout le système sur la clé USB
 
-Après `ExitBootServices`, le firmware ne lit plus la clé pour nous. Pour y
-accéder lui-même, le noyau aurait besoin d'un pilote xHCI (le contrôleur
-USB 3), de la pile USB et du protocole USB Mass Storage : l'un des pilotes les
-plus difficiles d'un OS.
-
-On utilise donc un **ramdisk** : le système de fichiers est copié en mémoire
-au démarrage.
+La clé a deux partitions, qui ont chacune un seul rôle :
 
 ```
-   clé USB (partition EFI, FAT32)             mémoire
- ┌──────────────────────────────┐        ┌──────────────────┐
- │ \EFI\BOOT\BOOTX64.EFI        │───────▶│ chargeur         │
- │ \OSFI\KERNEL.ELF             │───────▶│ noyau            │
- │ \OSFI\ROOT.IMG               │───────▶│ ramdisk = « / »  │
- └──────────────────────────────┘        └──────────────────┘
-       lus par le chargeur, grâce aux services du firmware
+   partition 1 : démarrage (FAT32)        partition 2 : système (ext2)
+   nom OSFI-BOOT, contenu de build/esp/   nom OSFI-ROOT, contenu de build/rootfs/
+ ┌──────────────────────────────┐       ┌──────────────────────────────┐
+ │ \EFI\BOOT\BOOTX64.EFI        │       │ /bin    init, sh, ls...      │
+ │ \OSFI\KERNEL.ELF             │       │ /etc    init.conf, motd      │
+ │                              │       │ /home   les fichiers gardés  │
+ └──────────────┬───────────────┘       └──────────────┬───────────────┘
+   lue par le firmware, qui ne             lue et écrite par le noyau,
+   connaît que la FAT                      avec ses pilotes USB et ext2
 ```
 
-1. `ROOT.IMG` contient tous les fichiers du système (`/bin/sh`, `/bin/ls`...).
-2. Le chargeur le lit comme il lit déjà `KERNEL.ELF`, et passe son adresse et
-   sa taille dans `boot_info`.
-3. Le noyau monte ce contenu comme racine `/`, sans aucun pilote de disque.
+1. Le firmware lance le chargeur, qui lit le noyau sur la même partition.
+2. Le noyau démarre ses pilotes USB, cherche la partition nommée `OSFI-ROOT` (il
+   l'attend 15 secondes) et la monte sur `/`.
+3. Par-dessus, il installe ce qui n'est pas sur le disque : `/dev`, `/proc`, et
+   `/tmp` et `/run`, dont les fichiers sont en mémoire.
+4. Il lance `/bin/init`.
 
-Conséquence : les modifications sont perdues à l'extinction, comme avec un
-Linux live. Écrire sur la clé demandera un pilote de stockage USB, prévu plus tard.
+Sans partition système, il n'y a aucun programme : le noyau le dit et ouvre sa
+console de secours.
 
-**Format de `ROOT.IMG`.** Proposition : commencer par une archive **tar**. La
-commande `tar` la fabrique sans être root, et la lire demande peu de code. Elle
-est en lecture seule ; un petit système de fichiers en mémoire (tmpfs) servira
-pour écrire, par exemple dans `/tmp`. ext2 pourra la remplacer ensuite.
+Au début du projet, le noyau n'avait pas de pilote USB. Le chargeur lui apportait
+tous les fichiers dans une archive, `ROOT.IMG`, copiée en mémoire.
 
 ## Les étapes
 
@@ -130,7 +126,7 @@ processus. La moitié basse leur est réservée.
 
 | Adresse | Contenu |
 |---|---|
-| `0x0000000000000000` | les programmes (vide pour l'instant) |
+| `0x0000000000000000` | le programme en cours, différent pour chaque processus |
 | `0xFFFF800000000000` | toute la mémoire physique, à la suite |
 | `0xFFFFFF0000000000` | les piles du noyau |
 | `0xFFFFFFFF80000000` | le noyau |
@@ -189,12 +185,12 @@ démarrage).
 
 - Clavier PS/2, par l'I/O APIC : il a besoin des étapes 2 et 4.
 - Disposition française (AZERTY), avec Maj, Verr. Maj, AltGr et les accents.
-- Lecture de lignes (`read_line`), et une petite invite dans le noyau pour
-  l'essayer. Le programme `sh` la remplacera à l'étape 8.
+- Lecture de lignes (`read_line`), et une petite console dans le noyau. Elle sert
+  de secours depuis que `sh` l'a remplacée.
 
 Le clavier intégré du portable est en PS/2, celui du PC de bureau est en USB.
 
-### Pilote : USB et clavier USB (fait sous QEMU, à confirmer sur le PC de bureau)
+### Pilote : USB et clavier USB (fait, sous QEMU et sur le PC de bureau)
 
 - Bus PCI : trouver les contrôleurs, et recevoir leurs interruptions (MSI).
 - xHCI, le contrôleur USB 3 : `drivers/usb/xhci.c`.
@@ -204,21 +200,46 @@ Le clavier intégré du portable est en PS/2, celui du PC de bureau est en USB.
   le PS/2, donc la disposition et la lecture de lignes servent aux deux.
 
 Pas géré : les contrôleurs plus anciens (EHCI et avant), et tout ce qui n'est
-pas un clavier. La souris, la clé et les autres sont reconnues, sans plus.
+pas un clavier ou un disque. La souris et les autres sont reconnues, sans plus.
 
 **Réussi quand** les touches tapées s'affichent à l'écran (`make
 test-keyboard`).
 
-### 5. Fichiers
+### 5. Fichiers (fait sous QEMU, à confirmer sur les deux PC)
 
-- Chargeur : lire `\OSFI\ROOT.IMG` et l'ajouter à `boot_info`.
 - VFS : une interface commune à tous les systèmes de fichiers.
-- Ramdisk en lecture, puis tmpfs, devfs (`/dev/console`) et procfs.
+- tmpfs : des fichiers en mémoire, perdus à l'extinction, pour `/tmp` et `/run`.
+- devfs dans `/dev` (console, null, zero, disques) et procfs dans `/proc`.
 - Descripteurs de fichiers.
 
-**Réussi quand** le noyau liste `/` et affiche un fichier de `ROOT.IMG`.
+**Réussi quand** le noyau liste `/` et affiche un fichier de `/etc`
+(`make test-files`).
 
-### 6 et 7. Processus et appels système
+### Pilote : stockage USB (fait sous QEMU, à confirmer)
+
+- USB Mass Storage, « Bulk-Only Transport », avec des commandes SCSI. L'écriture
+  n'est permise que dans une partition nommée `OSFI-ROOT`.
+- Les disques et leurs partitions (GPT ou MBR) sont dans `/dev` : `usb0`,
+  `usb0p1`...
+
+**Réussi quand** l'empreinte d'une partition lue en entier est celle calculée
+sur le PC (`make test-usb-disk`).
+
+### Système de fichiers sur la clé : ext2 (fait sous QEMU, à confirmer)
+
+La partition système, `OSFI-ROOT`, est en ext2.
+Les modifications restent en mémoire une demi-seconde au plus, puis partent
+ensemble sur la clé. Si le courant est coupé pendant cet envoi, denyx le voit au
+démarrage suivant et n'écrit plus, jusqu'à une réparation sous Linux avec
+`e2fsck`. Il manque les liens symboliques.
+
+**Réussi quand** Linux relit les fichiers écrits par denyx et qu'`e2fsck` ne trouve
+aucune erreur (`make test-ext2`).
+
+ext4 viendra peut-être plus tard : il reprend la même base, mais son journal et
+ses sommes de contrôle rendent l'écriture bien plus délicate.
+
+### 6 et 7. Processus et appels système (fait sous QEMU, à confirmer sur les deux PC)
 
 Ces deux briques se construisent ensemble, car un programme en ring 3 ne peut
 rien montrer sans appel système. Dans l'ordre :
@@ -228,34 +249,136 @@ rien montrer sans appel système. Dans l'ordre :
 3. `fork` et `wait`, puis `open`, `read`, `close`, `brk` ;
 4. les pipes, puis les signaux.
 
-Le noyau doit vérifier chaque adresse reçue d'un programme avant de l'utiliser.
+Les choix faits :
+
+- **Adresses.** Le noyau vérifie chaque adresse reçue d'un programme, puis la
+  traduit lui-même (`proc/memory.c`). Il ne la suit jamais directement : SMEP et
+  SMAP, quand le processeur les a, le lui interdisent.
+- **fork** ne copie aucune page. Le parent et l'enfant les partagent en lecture seule,
+  et la première écriture dans une page en fait une copie (« copy-on-write »). Le
+  noyau compte, pour chaque page, combien de processus s'en servent.
+- **Zones** (`proc/area.c`) : la mémoire d'un programme est une liste de zones, avec
+  leurs droits : le code, les données, le tas, la pile et ce que demande `mmap`
+  (mémoire neuve ou fichier, privé ou partagé).
+- **Tas et pile** reçoivent leurs pages au premier accès. La pile va jusqu'à 8 Mo,
+  le tas jusqu'à 1 Go. Sans mémoire, le programme est arrêté ; 4 Mo restent
+  toujours au noyau.
+- **Signaux** (`proc/signal.c`) : un signal arrête le programme, sauf s'il l'ignore, le
+  retarde, ou a choisi une fonction à appeler. Le noyau pose alors les registres sur
+  la pile du programme, saute à cette fonction, puis les reprend. `SIGNAL_KILL` et
+  `SIGNAL_STOP` ne se refusent pas.
+- **Groupes** : une commande comme `ls | wc` forme un groupe. Celui du premier plan
+  a le clavier, et lui seul reçoit Ctrl+C et Ctrl+Z.
+- **Environnement** : chaque programme reçoit les variables de celui qui le lance.
+- **Registres SSE** : gardés et rendus à chaque changement de programme. AVX est
+  interdit.
+- **Droits** : chaque processus a un utilisateur et des groupes (`proc/identity.c`),
+  chaque fichier un propriétaire, un groupe et des droits. Le noyau compare les deux à
+  chaque ouverture, création ou effacement (`fs/rights.c`). root passe partout. Monter
+  un disque, éteindre et lire un disque brut lui sont réservés. `setuid` et « sticky »
+  marchent comme sous Linux.
+- **Mots de passe** : le noyau ne les connaît pas. `login` et `su` les vérifient avec
+  `/etc/shadow`, puis changent d'utilisateur. C'est le format de Linux (`$5$`).
+
+La suite naturelle : la protection contre
+Meltdown (tables de pages séparées), absente pour l'instant.
 
 **Réussi quand** un programme lance un autre programme et attend sa fin, et
-qu'un programme fautif est arrêté sans gêner le reste.
+qu'un programme fautif est arrêté sans gêner le reste (`make test-user`).
 
-### 8. Espace utilisateur
+### 8. Espace utilisateur (commencé)
 
-- Petite libc : `printf`, `malloc`, fonctions de chaînes.
-- `sh`, puis `ls`, `cat`, `echo`...
+- La libc, avec les en-têtes standard (`stdio.h`, `stdlib.h`, `string.h`, `unistd.h`,
+  `errno.h`, `time.h`, `signal.h`, `dirent.h`, `sys/*.h`, sockets, `pwd.h`...) :
+  `FILE` avec tampons, `printf` complet (avec `%f`, `%e`, `%g`), `sscanf`, `strtol`,
+  `qsort`, `strftime`, `getopt`, `getaddrinfo`. Une fonction qui échoue rend -1 et
+  met la raison dans `errno`. Ce qui est propre à denyx est dans `<denyx/...>`.
+  `make test-libc` la vérifie ; le même programme donne le même résultat sous Linux.
+- `sh`, en plusieurs fichiers dans `user/bin/sh/` : tubes, redirections, variables,
+  `*`, `&&`, `||`, `if`, `for`, `while`, alias, historique, Tab, Ctrl+Z, `fg` et
+  `bg`. Il lit les touches une par une et tient la ligne à jour avec des séquences
+  ANSI, que la console du noyau comprend.
+- Une quarantaine de programmes, dont `mv`, `find`, `grep`, `sort`, `date` et
+  `poweroff`. La liste est dans le README.
+- `init`, le processus 1 : il lance les services de `/etc/init.conf`, les relance
+  et adopte les orphelins. La commande `service` lui laisse ses demandes dans
+  `/run/requests` (`make test-init`).
+- Plus tard peut-être, une bibliothèque partagée (`libc.so`), une seule copie en
+  mémoire pour tous les programmes. Il faut pour cela un éditeur de liens dans
+  denyx, qui relie chaque programme à son lancement, des pages partagées entre
+  processus et du code qui marche à n'importe quelle adresse.
+- `less`, `edit` et `top` occupent tout l'écran. La console a pour eux un second écran
+  et le texte en inverse, et `libc/src/screen.c` n'envoie que les lignes qui changent.
+  `top` lit `/proc/stat` et `/proc/processes` : le timer compte chaque battement au
+  thread qu'il interrompt.
+- Six consoles virtuelles (Alt+F1 à Alt+F6). Chacune a son contenu, ses touches en
+  attente et son groupe au premier plan. Un programme hérite de la console de son
+  parent, et `/dev/console` désigne toujours la sienne. Dans `init.conf`, les modes
+  `console2` à `console6` y lancent un shell (`make test-consoles`).
+- L'écran : 930 caractères, en normal et en gras, 16 couleurs de texte et de fond. On
+  écrit en mémoire, puis seules les différences sont dessinées. Les pages de l'écran
+  sont en « write-combining » : le processeur regroupe les pixels avant l'envoi.
+- Le premier démarrage demande un nom et un mot de passe (`user/bin/login/setup.c`). La clé
+  n'en contient aucun avant.
+- Les comptes : `login`, `su`, `passwd`, `adduser`, `id`, `chmod`, `chown` (`make
+  test-login`). Les fichiers peuvent avoir plusieurs noms (`ln`).
+- À venir : les liens symboliques (`ln -s`), et `mount` depuis le shell.
 
 **Réussi quand** on tape `ls | cat` dans le shell, sur le portable démarré avec
-la clé.
+la clé (`make test-shell` sous QEMU).
+
+### 9. Réseau (fait sous QEMU, à essayer sur les deux PC)
+
+Les deux PC sont en Wi-Fi, sans câble. En attendant un pilote Wi-Fi, le réseau passe
+par le téléphone, en partage de connexion USB.
+
+- Les cartes, chacune avec son pilote :
+  - `drivers/net/igb.c` : l'Intel 82576, celle de QEMU (`-device igb`). Anneaux de
+    descripteurs en mémoire, interruptions MSI, lien relancé par le PHY.
+  - `drivers/usb/usb_network.c` : un téléphone en partage de connexion USB. Trois
+    façons d'emballer les trames : RNDIS (Android jusqu'au Pixel 5), CDC-ECM (la plus
+    simple) et CDC-NCM (Pixel 6 et plus récents, plusieurs trames par transfert).
+    QEMU n'imite que RNDIS (`-device usb-net`) : ECM et NCM ne sont essayés que sur le
+    vrai téléphone.
+- `net/` : la pile, en couches, comme dans un livre.
+  - `device.c` : les cartes (`lo`, `eth0`, `usbnet0`), et le thread « net » qui traite
+    chaque trame reçue. Un seul verrou (`net_lock`) protège toute la pile.
+  - `ethernet.c`, `arp.c` (adresse IP vers adresse MAC), `ipv4.c` (choisir la carte
+    et la passerelle), `icmp.c` (ping), `udp.c`, `tcp.c`, `dhcp.c` (demander une
+    adresse au démarrage et à chaque branchement).
+  - `socket.c` : les appels système, aux numéros de Linux (`socket`, `connect`,
+    `bind`, `listen`, `accept`, `sendto`, `recvfrom`, `shutdown`). Une socket est un
+    fichier ouvert : `read`, `write` et `close` marchent dessus.
+  - Simplifications : pas de fragments IP, TCP garde seulement les segments dans
+    l'ordre, pas d'IPv6.
+- `/proc/network`, `/proc/arp`, `/proc/sockets` montrent l'état de la pile.
+- Les programmes : `ifconfig`, `ping`, `host` (DNS), `nc`, `wget` (HTTP et HTTPS).
+  Les noms se trouvent dans `/etc/hosts`, puis par DNS.
+- HTTPS : TLS 1.2 avec BearSSL (brique `ssl/`), une bibliothèque sans `malloc`
+  faite pour les petits systèmes. Le hasard vient de `RDRAND` et de `/dev/random`,
+  la date de `time()`, et les autorités racines de `/etc/ssl/certs`.
+
+**Réussi quand** `ping` et `wget` marchent sur le PC de bureau à travers le
+téléphone (`make test-network` et `make test-usb-network` sous QEMU).
 
 ### Plus tard
 
-- USB Mass Storage, sur le pilote xHCI déjà écrit (écrire sur la clé).
-- Disques internes (NVMe, AHCI), réseau.
+- Disques internes (NVMe, AHCI).
+- Le Wi-Fi : l'Intel BE200 du PC de bureau, puis la MediaTek du portable. C'est
+  beaucoup plus gros qu'une carte filaire : un microcode à charger, et le WPA2 à
+  faire soi-même.
+- TLS 1.3, peut-être écrit à la main pour apprendre. IPv6.
 
 ## Différences avec myos
 
-| | myos (BIOS) | os-fi (UEFI seul) |
+| | myos (BIOS) | denyx (UEFI seul) |
 |---|---|---|
 | Texte à l'écran | VGA texte en `0xB8000` possible | pixels du framebuffer |
 | Interruptions | PIC au départ, puis APIC | APIC seul, décrit par ACPI |
 | Timer | PIT, puis timer de l'APIC | timer de l'APIC, HPET |
-| Disque | IDE d'abord | ramdisk, puis USB, NVMe ou AHCI |
+| Disque | IDE d'abord | clé USB, plus tard NVMe ou AHCI |
 
-Un PC récent peut ne plus avoir le PIC, le PIT ni l'IDE : os-fi ne compte pas
+Un PC récent peut ne plus avoir le PIC, le PIT ni l'IDE : denyx ne compte pas
 dessus.
 
 ## Organisation du code
@@ -263,31 +386,37 @@ dessus.
 À la racine :
 
 - `kernel/` : le noyau, avec ses en-têtes internes.
-- `user/` : la libc et les programmes ; nouvelle brique, créée à l'étape 6.
+- `libc/` : la bibliothèque C, en `libc.a`. Chaque programme reçoit une copie des
+  fonctions dont il se sert (liaison statique).
+- `ssl/` : BearSSL, telle que son auteur la distribue, en `libbearssl.a`.
+- `user/` : les programmes.
 - `common/` : seulement ce qui traverse une frontière entre briques.
-  `bootinfo.h` aujourd'hui, puis les numéros d'appels système et les codes
-  d'erreur.
+  `bootinfo.h`, les numéros des appels système (`syscall.h`) et les codes
+  d'erreur (`error_codes.h`).
 
-Dans `kernel/`, un sous-dossier par rôle. ✓ = existe déjà, les autres seront
-créés à l'étape indiquée, quand ils auront du contenu.
+Dans `kernel/`, un sous-dossier par rôle :
 
 ```
 kernel/
-├── makefile         ✓ compile tous les .c des sous-dossiers
-├── init/            ✓ l'entrée du noyau : kmain
-├── arch/x86_64/     ✓ ce qui dépend du processeur : ports, disposition en
+├── makefile         compile tous les .c des sous-dossiers
+├── init/            l'entrée du noyau : kmain
+├── arch/x86_64/     ce qui dépend du processeur : ports, disposition en
 │                      mémoire, GDT, TSS, IDT, APIC, timer, réveil des autres
-│                      processeurs, changement de contexte ; étape 6 : syscall
-├── console/         ✓ texte à l'écran, police, lecture de lignes
-├── drivers/         ✓ port série, horloges, claviers PS/2 et USB, PCI
-├── lib/             ✓ kprintf, panic, memcpy...
-├── acpi/            ✓ lecture des tables ACPI
-├── mm/              ✓ mémoire : pages, tables de pages, kmalloc
-├── sync/            ✓ verrous : spinlock (tourne en rond), mutex (endort)
-├── sched/           ✓ threads, partage du temps, files d'attente
-├── fs/                étape 5 : VFS, ramdisk, tmpfs, devfs, procfs
-├── proc/              étape 6 : processus, exec, fork, signaux, pipes
-└── syscall/           étape 7 : la table des appels système
+│                      processeurs, changement de contexte, passage en ring 3
+├── console/         texte à l'écran, police, lecture de lignes
+├── drivers/         port série, horloges, PCI, claviers PS/2 et USB, clés USB,
+│                      cartes réseau (net/igb.c, usb/usb_network.c)
+├── lib/             kprintf, panic, memcpy...
+├── acpi/            lecture des tables ACPI
+├── mm/              mémoire : pages, tables de pages, kmalloc
+├── sync/            verrous : spinlock (tourne en rond), mutex (endort)
+├── sched/           threads, partage du temps, files d'attente
+├── fs/              VFS, droits, fichiers ouverts, ext2, tmpfs, devfs, procfs
+├── block/           disques et partitions
+├── net/             la pile réseau : Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP
+├── proc/            processus, exec, fork, zones de mémoire, signaux, pipes,
+│                      utilisateurs
+└── syscall/         la table des appels système
 ```
 
 Un en-tête s'inclut avec son dossier, ce qui dit d'où il vient :

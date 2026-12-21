@@ -14,7 +14,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/smp.h"
 
-#define TSS_SELECTOR 0x18
+#define TSS_SELECTOR 0x28
 #define MSR_GS_BASE  0xC0000101
 
 _Static_assert(sizeof(struct tss) == 104, "tss: wrong size");
@@ -32,9 +32,11 @@ void gdt_init(struct cpu *cpu, uint8_t *stacks)
     gdt[0] = 0;
     gdt[1] = 0x00AF9A000000FFFFull;     // 0x08 : code 64 bits du noyau
     gdt[2] = 0x00CF92000000FFFFull;     // 0x10 : données du noyau
+    gdt[3] = 0x00CFF2000000FFFFull;     // 0x18 : données du ring 3
+    gdt[4] = 0x00AFFA000000FFFFull;     // 0x20 : code 64 bits du ring 3
     // Le descripteur de la TSS occupe deux cases
-    gdt[3] = limit | (base & 0xFFFFFF) << 16 | 0x89ull << 40 | (base >> 24 & 0xFF) << 56;
-    gdt[4] = base >> 32;
+    gdt[5] = limit | (base & 0xFFFFFF) << 16 | 0x89ull << 40 | (base >> 24 & 0xFF) << 56;
+    gdt[6] = base >> 32;
 
     struct { uint16_t limit; uint64_t base; } __attribute__((packed))
         gdtr = { sizeof(cpu->gdt) - 1, (uint64_t)gdt };

@@ -10,26 +10,41 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
+#include "block/block.h"
 #include "bootinfo.h"
 #include "console/console.h"
 #include "drivers/clock.h"
+#include "arch/x86_64/user_mode.h"
+#include "drivers/fw_cfg.h"
 #include "drivers/keymap.h"
 #include "drivers/ps2.h"
+#include "drivers/rtc.h"
 #include "drivers/serial.h"
+#include "drivers/net/igb.h"
 #include "drivers/usb/usb.h"
+#include "fs/devfs.h"
+#include "fs/ext2.h"
+#include "fs/procfs.h"
+#include "fs/tmpfs.h"
 #include "init/crash_test.h"
+#include "init/file_test.h"
 #include "init/memory_test.h"
 #include "init/prompt.h"
 #include "init/sched_test.h"
 #include "init/smp_test.h"
 #include "lib/kprintf.h"
+#include "lib/random.h"
 #include "lib/units.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
+#include "net/net.h"
+#include "proc/process.h"
 #include "sched/scheduler.h"
+#include "version.h"
 
 #define CHECK_MS 500
 #define CHECK_OTHERS_MS 200
+#define ROOT_WAIT_MS    15000   // attente de la clé au démarrage
 
 // Notre copie : l'original est dans la mémoire basse, qu'on va quitter
 static struct boot_info boot;
@@ -69,7 +84,7 @@ static void print_title(const char *t)
 static void print_memory(const struct boot_info *bi)
 {
     static const char *names[] = {
-        [MEM_FREE] = "free", [MEM_LOADER] = "kernel and loader",
+        [MEM_FREE] = "free", [MEM_LOADER] = "kernel",
         [MEM_ACPI] = "ACPI tables", [MEM_RESERVED] = "reserved",
     };
     const struct memory_region *z = phys_to_virt(bi->regions);
@@ -184,17 +199,106 @@ static int start_scheduler(void)
     return sched_check();
 }
 
-// Cherche un clavier, en USB et en PS/2. Son absence n'empêche pas le noyau de
-// marcher. Renvoie 1 si on peut en attendre des touches, 2 s'il faut d'abord
-// en brancher un.
-static int start_keyboard(void)
+// Renvoie le nombre de contrôleurs USB qui marchent
+static int start_usb(void)
 {
     print_title("USB");
     int controllers = usb_init();
+    print_title("Disks");
+    block_print();
+    return controllers;
+}
+
+// Cherche un clavier, en USB et en PS/2. Son absence n'empêche pas le noyau de
+// marcher. Renvoie 1 si on peut en attendre des touches, 2 s'il faut d'abord
+// en brancher un.
+static int start_keyboard(int controllers)
+{
     print_title("Keyboard");
     int ps2 = ps2_init(), usb = usb_keyboard_count();
     kprintf("  USB keyboards: %d\n  layout: %s\n", usb, KEYMAP_NAME);
     return ps2 || usb ? 1 : controllers ? 2 : 0;
+}
+
+// La racine de la partition système, celle qui contient /bin, /etc et le reste. La
+// clé met parfois plusieurs secondes à répondre : on l'attend. Renvoie 0 si elle
+// manque ou si elle est illisible.
+static struct node *find_system(int controllers)
+{
+    struct block_device *b = block_find_label(ROOT_LABEL);
+    if (!b && controllers)
+        kprintf("  waiting for the partition " ROOT_LABEL "...\n");
+    for (int ms = 0; !b && controllers && ms < ROOT_WAIT_MS; ms += 100) {
+        thread_sleep_ms(100);
+        b = block_find_label(ROOT_LABEL);
+    }
+    if (!b) {
+        kprintf("  not found\n");
+        return 0;
+    }
+    struct node *root;
+    int error = ext2_open(b, &root);
+    if (error)
+        kprintf("  %s: %s\n", b->name, error_text(error));
+    else
+        kprintf("  %s is the system partition\n", b->name);
+    node_put(&b->node);
+    return error ? 0 : root;
+}
+
+// Installe « / », et dessus ce qui n'est pas sur le disque. Sans partition système,
+// « / » est vide, en mémoire : de quoi utiliser la console du noyau. Renvoie 0 dans
+// ce cas.
+static int start_files(int controllers)
+{
+    print_title("Files");
+    rtc_init();                         // pour dater les fichiers
+    random_init();
+    struct node *system = find_system(controllers), *root = system ? system : tmpfs_new(0755);
+    if (!root || vfs_mount("/", root, system ? "ext2" : "tmpfs"))
+        panic("cannot create the root directory");
+
+    const struct {
+        const char *path, *name;
+        struct node *root;
+    } others[] = {
+        { "/dev", "devfs", devfs_init() }, { "/proc", "procfs", procfs_init() },
+        { "/tmp", "tmpfs", tmpfs_new(01777) }, { "/run", "tmpfs", tmpfs_new(0755) },
+    };
+    kprintf("  %s on /", system ? "ext2" : "tmpfs");
+    for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        int error = others[i].root ? vfs_mount(others[i].path, others[i].root, others[i].name)
+                                   : ERROR_NO_MEMORY;
+        kprintf(", %s on %s%s%s", others[i].name, others[i].path, error ? ": " : "",
+                error ? error_text(error) : "");
+    }
+    kprintf("\n");
+    return system != 0;
+}
+
+// Les cartes réseau. DHCP répond en quelques millisecondes sur un réseau local : on
+// l'attend un peu, pour afficher l'adresse obtenue.
+static void start_network(void)
+{
+    print_title("Network");
+    net_init();
+    igb_init();
+    net_wait_addresses(2000);
+    net_print();
+}
+
+// init, ou le programme que QEMU demande (make test-user). On en revient quand il
+// se termine.
+static void start_programs(int keyboard)
+{
+    char path[64] = "/bin/init";
+    console_set_color(WHITE);
+    if (!fw_cfg_read("opt/denyx/program", path, sizeof(path)) && !keyboard)
+        return;
+    const char *const arguments[] = { path, 0 };
+    int status = process_run(path, arguments);
+    if (status < 0)
+        kprintf("%s: %s\n", path, error_text(status));
 }
 
 // La suite du démarrage, sur la pile définitive du noyau
@@ -210,7 +314,10 @@ static void kernel_main(void)
     print_size(KERNEL_STACK_SIZE);
     kprintf(", with a guard page below\n");
     memory_test();
+    user_mode_init_cpu();
     sched_init();               // ce code devient le thread « main »
+    process_init();
+    console_init_others();
     // Sans timer, rien ne permet de mesurer les délais du réveil
     const char *problem = !start_interrupts(&boot) ? "TIMER NOT WORKING"
                         : !start_processors() ? "SOME PROCESSORS NOT WORKING"
@@ -218,16 +325,31 @@ static void kernel_main(void)
     smp_test();
     sched_test();
     crash_test();
-    int keyboard = !problem && start_keyboard();
+    // Deux protections du processeur contre les erreurs du noyau (user_mode.h)
+    print_title("Programs");
+    kprintf("  ring 3: ready, SMEP %s, SMAP %s\n", user_mode_smep ? "on" : "not available",
+            user_mode_smap ? "on" : "not available");
+    int controllers = problem ? 0 : start_usb();
+    int keyboard = problem ? 0 : start_keyboard(controllers);
+    int system = problem ? 0 : start_files(controllers);
+    if (system)
+        file_test();
+    if (!problem)
+        start_network();
 
     // Le texte change aussi, pas seulement la couleur : le journal série n'a pas
     // de couleurs, et « make test » y cherche KERNEL STARTED
     console_set_color(problem ? RED : GREEN);
     kprintf("\n");
-    print_banner(problem ? problem : "KERNEL STARTED");
+    print_banner(problem ? problem : "KERNEL STARTED, denyx " DENYX_VERSION);
 
     if (keyboard == 2)
         kprintf("No keyboard found: plug in a USB keyboard.\n");
+    if (system)
+        start_programs(keyboard);
+    else if (!problem)
+        kprintf("No system partition (" ROOT_LABEL ", in ext2): no programs. Plug in the key\n"
+                "written by make usb, then restart this PC.\n");
     if (keyboard)
         prompt();
 
@@ -259,6 +381,7 @@ __attribute__((noreturn)) void kmain(const struct boot_info *bi)
 
     console_set_color(GREEN);
     print_banner("ENTERING THE KERNEL");
+    kprintf("denyx " DENYX_VERSION "\n");
 
     print_boot_info(&boot);
 

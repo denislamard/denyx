@@ -10,6 +10,7 @@
 #include "arch/x86_64/interrupts.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/timer.h"
+#include "arch/x86_64/user_mode.h"
 #include "drivers/clock.h"
 #include "lib/kprintf.h"
 #include "lib/memory.h"
@@ -47,10 +48,12 @@ void smp_init_boot_cpu(void)
 // L'entrée en C d'un processeur réveillé
 __attribute__((noreturn)) static void cpu_main(struct cpu *cpu, uint8_t *stacks)
 {
+    vmm_init_cpu();
     vmm_switch(vmm_kernel_space());     // quitter les tables provisoires
     gdt_init(cpu, stacks);
     interrupts_load();
     lapic_enable();
+    user_mode_init_cpu();
     sched_init_cpu();
     timer_start();
     interrupts_enable();
@@ -98,6 +101,8 @@ static int start_cpu(uint32_t apic_id, uint64_t page, struct trampoline_data *da
 {
     struct cpu *cpu = new_cpu(apic_id);
     data->stack = vmm_new_stack();
+    if (!data->stack)
+        panic("out of memory for a processor");
     data->cpu = (uint64_t)cpu;
 
     // Les délais sont ceux d'Intel. Le second SIPI sert si le premier s'est
@@ -118,11 +123,13 @@ static int start_cpu(uint32_t apic_id, uint64_t page, struct trampoline_data *da
     return 1;
 }
 
-// Un processeur qui plante arrête les autres par une NMI, l'interruption que
-// rien ne peut couper. Toute autre NMI signale une panne du matériel.
+static int stopping;                // smp_stop_others est en cours
+
+// Un processeur arrête les autres par une NMI, l'interruption que
+// rien ne peut couper, quand il plante ou pour éteindre le PC. Toute autre NMI signale une panne du matériel.
 static void on_nmi(struct interrupt_frame *f)
 {
-    if (panic_in_progress())
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
         cpu_halt();
     exception_report(f);
 }
@@ -212,6 +219,7 @@ void smp_call_all(void (*function)(void *), void *argument)
 
 void smp_stop_others(void)
 {
+    __atomic_store_n(&stopping, 1, __ATOMIC_RELEASE);
     if (cpu_online_count > 1)
         lapic_send_nmi_to_others();
 }

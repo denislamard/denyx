@@ -25,14 +25,21 @@
 
 static struct spinlock lock;
 static uint64_t low_page;           // voir pmm_low_page
-static uint64_t bitmap_phys;        // adresse physique du bitmap
+static uint64_t bitmap_phys;        // adresse physique du bitmap, suivi de extra_users
 static uint64_t page_count;         // pages suivies par le bitmap
 static uint64_t free_count;
+static uint64_t total_count;        // ce qu'il valait au départ
 static uint64_t first_word;         // aucun bit à 0 avant ce mot de 64 bits
 
 static uint64_t *bitmap(void)
 {
     return phys_to_virt(bitmap_phys);
+}
+
+// Pour chaque page, combien d'utilisateurs en plus du premier : 0 presque toujours
+static uint32_t *extra_users(void)
+{
+    return phys_to_virt(bitmap_phys + page_count / 8);
 }
 
 static int is_used(uint64_t page)
@@ -72,14 +79,15 @@ void pmm_init(const struct boot_info *bi)
 
     // Le bitmap doit lui-même être rangé quelque part : dans la première zone
     // libre assez grande
-    uint64_t bytes = page_count / 8, bitmap_pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t bytes = page_count / 8 + page_count * 4, bitmap_pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
     for (uint64_t i = 0; i < bi->region_count && !bitmap_phys; i++)
         if (usable(&z[i], &start, &end) && end - start >= bitmap_pages)
             bitmap_phys = start * PAGE_SIZE;
     if (!bitmap_phys)
         panic("no room for the page bitmap");
 
-    memset(bitmap(), 0xFF, bytes);
+    memset(bitmap(), 0xFF, page_count / 8);
+    memset(extra_users(), 0, page_count * 4);
     for (uint64_t i = 0; i < bi->region_count; i++)
         if (usable(&z[i], &start, &end))
             for (uint64_t p = start; p < end; p++)
@@ -90,6 +98,7 @@ void pmm_init(const struct boot_info *bi)
     for (uint64_t i = 0; i < bitmap_pages; i++)
         set_used(bitmap_phys / PAGE_SIZE + i);
     free_count -= bitmap_pages;
+    total_count = free_count;
 }
 
 static uint64_t alloc_locked(uint64_t count)
@@ -137,12 +146,21 @@ void pmm_free(uint64_t address, uint64_t count)
     for (uint64_t p = first; p < first + count; p++) {
         if (!is_used(p))
             panic("pmm_free: page %p is already free", (void *)(p * PAGE_SIZE));
+        if (__atomic_load_n(&extra_users()[p], __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_sub(&extra_users()[p], 1, __ATOMIC_RELEASE);
+            continue;
+        }
         bitmap()[p / 64] &= ~(1ull << p % 64);
+        free_count++;
     }
-    free_count += count;
     if (first / 64 < first_word)
         first_word = first / 64;
     spin_unlock(&lock, flags);
+}
+
+uint64_t pmm_total_pages(void)
+{
+    return total_count;
 }
 
 uint64_t pmm_free_pages(void)
@@ -153,4 +171,30 @@ uint64_t pmm_free_pages(void)
 uint64_t pmm_low_page(void)
 {
     return low_page;
+}
+
+uint64_t pmm_alloc_user(void)
+{
+    uint64_t page = pmm_free_pages() > PMM_RESERVE ? pmm_alloc(1) : 0;
+    if (page)
+        memset(phys_to_virt(page), 0, PAGE_SIZE);
+    return page;
+}
+
+void pmm_share(uint64_t page)
+{
+    __atomic_fetch_add(&extra_users()[page / PAGE_SIZE], 1, __ATOMIC_RELAXED);
+}
+
+int pmm_is_shared(uint64_t page)
+{
+    return __atomic_load_n(&extra_users()[page / PAGE_SIZE], __ATOMIC_ACQUIRE) != 0;
+}
+
+uint64_t pmm_copy_page(uint64_t page)
+{
+    uint64_t copy = pmm_free_pages() > PMM_RESERVE ? pmm_alloc(1) : 0;
+    if (copy)
+        memcpy(phys_to_virt(copy), phys_to_virt(page), PAGE_SIZE);
+    return copy;
 }

@@ -18,5 +18,9 @@ int acpi_init(uint64_t rsdp);
 
 // Cherche une table par sa signature de 4 lettres ("APIC", "HPET"...)
 const void *acpi_find(const char *signature);
+const void *acpi_find_next(const char *signature, int n);   // la n-ième, depuis 0
+
+// La DSDT décrit la carte mère. C'est la FADT qui donne son adresse. 0 = absente.
+const struct acpi_header *acpi_dsdt(void);
 
 #endif

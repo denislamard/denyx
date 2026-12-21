@@ -32,4 +32,8 @@ void interrupts_set_handler(int vector, interrupt_handler handler);
 // exceptions.c : affiche ce qui s'est passé et arrête le noyau
 __attribute__((noreturn)) void exception_report(const struct interrupt_frame *f);
 
+// Le nom d'une exception, et ce qu'une faute de page essayait de faire, pour CR2
+const char *exception_name(uint64_t vector);
+void exception_explain_page_fault(uint64_t error, uint64_t address);
+
 #endif

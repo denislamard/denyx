@@ -6,8 +6,17 @@
 #include "drivers/usb/usb.h"
 #include "sched/scheduler.h"
 
-// Un contrôleur. Un seul thread à la fois s'en sert, sauf l'interruption, qui
-// ne touche que `signal`.
+// Un travail confié au thread du contrôleur, voir usb_run
+struct usb_work {
+    void (*function)(void *);
+    void *argument;
+    int done;
+    struct thread_queue waiting;
+    struct usb_work *next;
+};
+
+// Un contrôleur. Seul le thread `owner` s'en sert. L'interruption et usb_run ne
+// touchent que ce que `lock` protège.
 struct xhci {
     struct pci_device pci;
     const char *problem;            // pourquoi il ne marche pas, 0 = il marche
@@ -32,9 +41,11 @@ struct xhci {
     uint8_t *port_slot_type;
     struct usb_device *devices[256];    // par numéro de slot
 
-    struct spinlock lock;           // protège `signal`
+    struct thread *owner;
+    struct spinlock lock;           // protège tout ce qui suit
     struct thread_queue waiting;
     int signal, interrupts_seen;
+    struct usb_work *works;         // du premier arrivé au dernier
 };
 
 // Codes de réponse
@@ -65,7 +76,7 @@ int xhci_add_device(struct usb_device *d);
 void xhci_forget_device(struct usb_device *d);
 // Taille des paquets de commande, connue seulement après une première lecture
 int xhci_set_packet_size(struct usb_device *d, int size);
-// Ouvre le canal permanent (d->endpoint...), et déclare les hubs
+// Ouvre les canaux de d->channels, et déclare les hubs
 int xhci_configure(struct usb_device *d);
 void xhci_listen(struct usb_device *d);         // demande les prochaines données
 int xhci_restart_channel(struct usb_device *d); // après une erreur
@@ -75,5 +86,15 @@ int xhci_restart_channel(struct usb_device *d); // après une erreur
 #define USB_DATA_SIZE 2048
 int usb_request(struct usb_device *d, uint8_t type, uint8_t request,
                 uint16_t value, uint16_t index, uint16_t length);
+
+
+// Un transfert par bloc vers ou depuis cette adresse physique, qui ne doit pas
+// passer une limite de 64 Ko. Même résultat que usb_request.
+int usb_bulk(struct usb_device *d, int channel, uint64_t address, uint32_t length);
+// Écoute un canal par blocs, sans attendre : quand des données arrivent dans ce
+// tampon, xhci.c appelle usb_network_receive. Même limite de 64 Ko.
+void xhci_listen_bulk(struct usb_device *d, int channel, uint64_t address, uint32_t length);
+// Débloque un canal que le périphérique a bloqué (CODE_STALL)
+int usb_clear_halt(struct usb_device *d, int channel);
 
 #endif

@@ -16,7 +16,8 @@ AS = nasm
 # -mcmodel=kernel       : le code est dans les 2 derniers Go d'adresses
 # -fno-pie              : adresse fixe, choisie dans kernel.ld
 # -mno-red-zone         : une interruption écrira juste sous la pile
-# -mgeneral-regs-only   : pas de registres SSE, que rien ne sauvegarde encore
+# -mgeneral-regs-only   : le noyau ne touche pas aux registres SSE, qui
+#                         gardent les calculs du programme interrompu
 # -fcf-protection=none, -fno-asynchronous-unwind-tables : pas de code ni de
 #                         tables en plus, dont on ne se sert pas
 # -g                    : pour retrouver une ligne à partir d'une adresse. Le
@@ -52,8 +53,8 @@ $(BUILD)/kernel/%.o: %.asm makefile ../common.mk
 	$(call say,AS,$<)
 	$(Q)$(AS) -f elf64 -g -F dwarf -o $@ $<
 
-# Le compilateur ne voit pas les .incbin : on déclare la police à la main
-$(BUILD)/kernel/console/font.o: console/terminus16.psf
+# Le compilateur ne voit pas les .incbin : on déclare les polices à la main
+$(BUILD)/kernel/console/font.o: console/terminus16.psf console/terminus16-bold.psf
 
 $(ELF): $(OBJ) $(LD_SCRIPT)
 	@mkdir -p $(@D)

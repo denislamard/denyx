@@ -245,7 +245,7 @@ static void test_exit(void)
 void sched_test(void)
 {
     char option[8];
-    if (!fw_cfg_read("opt/osfi/schedtest", option, sizeof(option)))
+    if (!fw_cfg_read("opt/denyx/schedtest", option, sizeof(option)))
         return;
     kprintf("\nscheduler test\n");
     test_fairness();

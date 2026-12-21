@@ -21,12 +21,17 @@ static const char *const names[32] = {
     [21] = "#CP control protection",
 };
 
+const char *exception_name(uint64_t vector)
+{
+    return vector < 32 && names[vector] ? names[vector] : "reserved";
+}
+
 // Le code d'erreur d'une faute de page dit ce qu'on essayait de faire
-static void explain_page_fault(uint64_t error)
+void exception_explain_page_fault(uint64_t error, uint64_t address)
 {
     const char *action = error & 1 << 4 ? "execute" : error & 1 << 1 ? "write" : "read";
     const char *reason = error & 1 << 0 ? "forbidden by the page rights" : "page not mapped";
-    kprintf("  %s at %p: %s\n", action, (void *)read_cr2(), reason);
+    kprintf("  %s at %p: %s\n", action, (void *)address, reason);
 }
 
 void exception_report(const struct interrupt_frame *f)
@@ -34,14 +39,13 @@ void exception_report(const struct interrupt_frame *f)
     // Si le rapport plante à son tour, on s'arrête net au lieu de boucler
     panic_begin();
 
-    const char *name = names[f->vector];
     console_set_color(RED);
     const struct thread *t = this_cpu()->current;
     kprintf("\nEXCEPTION %lu: %s (processor %u, thread %s)\n", f->vector,
-            name ? name : "reserved", this_cpu()->number, t ? t->name : "none");
+            exception_name(f->vector), this_cpu()->number, t ? t->name : "none");
     console_set_color(WHITE);
     if (f->vector == PAGE_FAULT)
-        explain_page_fault(f->error);
+        exception_explain_page_fault(f->error, read_cr2());
     // Pile débordée : le processeur n'a pas pu y signaler la faute de page, ce
     // qui en fait une faute double. CR2 contient toujours l'adresse fautive.
     if (f->vector == DOUBLE_FAULT && vmm_is_stack_guard(read_cr2()))

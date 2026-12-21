@@ -14,16 +14,33 @@
 static struct spinlock lock;
 static int panicking;
 
-static void put_char(char c)
+// Où va le résultat : à l'écran et sur le port série, ou dans un texte
+struct output {
+    char *text;                     // 0 = à l'écran
+    int size, length;
+    int console, serial;            // à l'écran : laquelle, et aussi sur le port série
+};
+
+static struct output to_console(int console)
 {
-    serial_putc(c);
-    console_putc(c);
+    return (struct output){ .console = console,
+                            .serial = console == 0 || console == console_active() };
 }
 
-static void put_repeat(char c, int n)
+static void put_char(struct output *o, char c)
+{
+    if (!o->text) {
+        if (o->serial)
+            serial_putc(c);
+        console_putc(o->console, c);
+    } else if (o->length < o->size - 1)     // garder une place pour le 0 final
+        o->text[o->length++] = c;
+}
+
+static void put_repeat(struct output *o, char c, int n)
 {
     while (n-- > 0)
-        put_char(c);
+        put_char(o, c);
 }
 
 // Nombre de caractères affichés, et non d'octets : en UTF-8, « é » occupe deux
@@ -37,18 +54,18 @@ static int text_length(const char *s)
     return n;
 }
 
-static void put_text(const char *s, int width, int left)
+static void put_text(struct output *o, const char *s, int width, int left)
 {
     int padding = width - text_length(s);
     if (!left)
-        put_repeat(' ', padding);
+        put_repeat(o, ' ', padding);
     while (*s)
-        put_char(*s++);
+        put_char(o, *s++);
     if (left)
-        put_repeat(' ', padding);
+        put_repeat(o, ' ', padding);
 }
 
-static void put_number(uint64_t n, unsigned base, int negative, int width, int zeros, int left)
+static void put_number(struct output *o, uint64_t n, unsigned base, int negative, int width, int zeros, int left)
 {
     char t[22];                     // signe + 20 chiffres + 0 final
     int i = sizeof(t) - 1;
@@ -59,21 +76,21 @@ static void put_number(uint64_t n, unsigned base, int negative, int width, int z
     } while (n);
     if (zeros && !left) {           // le signe passe avant les zéros
         if (negative)
-            put_char('-');
-        put_repeat('0', width - negative - (int)(sizeof(t) - 1 - i));
-        put_text(t + i, 0, 0);
+            put_char(o, '-');
+        put_repeat(o, '0', width - negative - (int)(sizeof(t) - 1 - i));
+        put_text(o, t + i, 0, 0);
         return;
     }
     if (negative)
         t[--i] = '-';
-    put_text(t + i, width, left);
+    put_text(o, t + i, width, left);
 }
 
-static void vkprintf(const char *f, va_list args)
+static void format_to(struct output *o, const char *f, va_list args)
 {
     for (; *f; f++) {
         if (*f != '%') {
-            put_char(*f);
+            put_char(o, *f);
             continue;
         }
         const char *start = f++;
@@ -92,39 +109,75 @@ static void vkprintf(const char *f, va_list args)
         switch (*f) {
         case 's': {
             const char *s = va_arg(args, const char *);
-            put_text(s ? s : "(null)", width, left);
+            put_text(o, s ? s : "(null)", width, left);
             break;
         }
         case 'c':
-            put_char((char)va_arg(args, int));
+            put_char(o, (char)va_arg(args, int));
             break;
         case 'd': {
             int64_t n = l ? va_arg(args, int64_t) : va_arg(args, int);
             // 0 - (uint64_t)n : juste même pour le plus petit nombre négatif
-            put_number(n < 0 ? 0 - (uint64_t)n : (uint64_t)n, 10, n < 0, width, zeros, left);
+            put_number(o, n < 0 ? 0 - (uint64_t)n : (uint64_t)n, 10, n < 0, width, zeros, left);
             break;
         }
         case 'u':
         case 'x': {
             uint64_t n = l ? va_arg(args, uint64_t) : va_arg(args, unsigned);
-            put_number(n, *f == 'x' ? 16 : 10, 0, width, zeros, left);
+            put_number(o, n, *f == 'x' ? 16 : 10, 0, width, zeros, left);
             break;
         }
         case 'p':
-            put_text("0x", 0, 0);
-            put_number((uint64_t)va_arg(args, void *), 16, 0, 16, 1, 0);
+            put_text(o, "0x", 0, 0);
+            put_number(o, (uint64_t)va_arg(args, void *), 16, 0, 16, 1, 0);
             break;
         case '%':
-            put_char('%');
+            put_char(o, '%');
             break;
         default:                    // format inconnu : on le montre tel quel
             while (start < f)
-                put_char(*start++);
+                put_char(o, *start++);
             if (!*f)
                 return;
-            put_char(*f);
+            put_char(o, *f);
         }
     }
+}
+
+static void vkprintf(const char *format, va_list args)
+{
+    struct output screen = to_console(console_current());
+    format_to(&screen, format, args);
+    console_draw();
+}
+
+int format_text(char *text, int size, const char *format, ...)
+{
+    struct output o = { .text = text, .size = size };
+    va_list args;
+    va_start(args, format);
+    format_to(&o, format, args);
+    va_end(args);
+    text[o.length] = 0;
+    return o.length;
+}
+
+void kprint_bytes(int console, const char *bytes, size_t count, int draw)
+{
+    uint64_t flags = spin_lock(&lock);
+    struct output screen = to_console(console);
+    while (count--)
+        put_char(&screen, *bytes++);
+    if (draw)
+        console_draw();
+    spin_unlock(&lock, flags);
+}
+
+void kprint_show_console(int console)
+{
+    uint64_t flags = spin_lock(&lock);
+    console_show(console);
+    spin_unlock(&lock, flags);
 }
 
 void kprintf(const char *format, ...)

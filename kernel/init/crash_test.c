@@ -49,7 +49,7 @@ static void print_dots(void *argument)
 void crash_test(void)
 {
     char what[16];
-    if (!fw_cfg_read("opt/osfi/crash", what, sizeof(what)))
+    if (!fw_cfg_read("opt/denyx/crash", what, sizeof(what)))
         return;
     kprintf("\ncrash test: %s\n", what);
 

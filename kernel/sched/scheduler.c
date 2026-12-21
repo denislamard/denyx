@@ -14,6 +14,8 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/smp.h"
 #include "arch/x86_64/timer.h"
+#include "fs/errors.h"
+#include "arch/x86_64/user_mode.h"
 #include "lib/kprintf.h"
 #include "mm/heap.h"
 #include "mm/vmm.h"
@@ -111,6 +113,22 @@ static void make_ready(struct thread *t)
     kick_idle_cpu();
 }
 
+// Ce qui change aussi quand les threads exécutent des programmes
+static void load_program(struct cpu *cpu, struct thread *old, struct thread *new)
+{
+    // Le noyau ne touche pas aux registres de calcul (SSE) : ils ne changent que
+    // d'un programme à l'autre
+    if (old->fpu)
+        fpu_save(old->fpu);
+    if (new->fpu)
+        fpu_restore(new->fpu);
+    uint64_t space = new->space ? new->space : vmm_kernel_space();
+    if (space != read_cr3())
+        vmm_switch(space);
+    // La pile à prendre en quittant le ring 3 : par interruption, par syscall
+    cpu->tss.rsp[0] = cpu->kernel_rsp = new->stack_top;
+}
+
 static void switch_thread(void)
 {
     struct cpu *cpu = this_cpu();
@@ -129,8 +147,10 @@ static void switch_thread(void)
     __atomic_store_n(&cpu->need_switch, 0, __ATOMIC_RELAXED);
     if (ready.first)
         kick_idle_cpu();
-    if (new != old)
+    if (new != old) {
+        load_program(cpu, old, new);
         switch_context(&old->rsp, new->rsp);
+    }
     // Ici, beaucoup de temps a pu passer, et on est peut-être sur un AUTRE
     // processeur : `cpu` ne vaut plus rien
 }
@@ -146,12 +166,14 @@ static void thread_start(void)
     thread_exit();
 }
 
-static struct thread *new_thread(const char *name, void (*function)(void *), void *argument)
+struct thread *thread_prepare(const char *name, void (*function)(void *), void *argument)
 {
     struct thread *t = kmalloc(sizeof(*t));
-    if (!t)
-        panic("out of memory for a thread");
-    uint64_t top = vmm_new_stack();
+    uint64_t top = t ? vmm_new_stack() : 0;
+    if (!top) {
+        kfree(t);
+        return 0;
+    }
     // La pile telle que switch_context l'aurait laissée : six registres, puis
     // l'adresse où revenir. Au-dessus, une fausse adresse de retour.
     uint64_t *stack = (uint64_t *)top;
@@ -169,10 +191,23 @@ static struct thread *new_thread(const char *name, void (*function)(void *), voi
 
 void thread_create(const char *name, void (*function)(void *), void *argument)
 {
-    struct thread *t = new_thread(name, function, argument);
+    struct thread *t = thread_prepare(name, function, argument);
+    if (!t)
+        panic("out of memory for a thread");
+    thread_launch(t);
+}
+
+void thread_launch(struct thread *t)
+{
     uint64_t flags = spin_lock(&lock);
     make_ready(t);
     spin_unlock(&lock, flags);
+}
+
+void thread_discard(struct thread *t)
+{
+    vmm_free_stack(t->stack_top);
+    kfree(t);
 }
 
 // Un thread ne peut pas effacer la pile sur laquelle il s'exécute : il laisse
@@ -209,8 +244,7 @@ static void reaper(void *argument)
         while (list) {
             struct thread *t = list;
             list = t->next;
-            vmm_free_stack(t->stack_top);
-            kfree(t);
+            thread_discard(t);
         }
     }
 }
@@ -250,7 +284,8 @@ void thread_sleep_ms(uint32_t ms)
     spin_unlock(&lock, flags);
 }
 
-static void wait(struct thread_queue *q, struct spinlock *data_lock, int limited, uint32_t ms)
+static int wait(struct thread_queue *q, struct spinlock *data_lock, int limited, uint32_t ms,
+                int interruptible)
 {
     // Prendre le verrou de l'ordonnanceur AVANT de rendre l'autre : un réveil
     // envoyé entre les deux doit attendre qu'on soit dans la file, sinon il
@@ -258,6 +293,11 @@ static void wait(struct thread_queue *q, struct spinlock *data_lock, int limited
     uint64_t flags = spin_lock(&lock);
     check_can_sleep();
     struct thread *t = this_cpu()->current;
+    if (interruptible && t->interrupted) {
+        spin_unlock(&lock, flags);
+        return ERROR_INTERRUPTED;
+    }
+    t->interruptible = interruptible;
     t->state = THREAD_BLOCKED;
     push(q, t);
     t->queue = q;
@@ -265,18 +305,55 @@ static void wait(struct thread_queue *q, struct spinlock *data_lock, int limited
         add_sleeper(t, ms);
     spin_unlock(data_lock, 0);
     switch_thread();
+    int result = interruptible && t->interrupted ? ERROR_INTERRUPTED : 0;
+    t->interruptible = 0;
     spin_unlock(&lock, flags);
     spin_lock(data_lock);
+    return result;
 }
 
 void wait_on(struct thread_queue *q, struct spinlock *data_lock)
 {
-    wait(q, data_lock, 0, 0);
+    wait(q, data_lock, 0, 0, 0);
 }
 
 void wait_on_ms(struct thread_queue *q, struct spinlock *data_lock, uint32_t ms)
 {
-    wait(q, data_lock, 1, ms);
+    wait(q, data_lock, 1, ms, 0);
+}
+
+int wait_or_interrupt(struct thread_queue *q, struct spinlock *data_lock)
+{
+    return wait(q, data_lock, 0, 0, 1);
+}
+
+int wait_or_interrupt_ms(struct thread_queue *q, struct spinlock *data_lock, uint32_t ms)
+{
+    return wait(q, data_lock, 1, ms, 1);
+}
+
+int sleep_or_interrupt(uint32_t ms)
+{
+    struct thread_queue nobody = { 0 };     // personne d'autre ne la connaît
+    struct spinlock nothing = { 0 };
+    uint64_t end = timer_ticks() + ((uint64_t)ms * TIMER_HZ + 999) / 1000, flags;
+    int error = 0;
+    flags = spin_lock(&nothing);
+    while (!error && timer_ticks() < end)
+        error = wait(&nobody, &nothing, 1, (uint32_t)((end - timer_ticks()) * 1000 / TIMER_HZ), 1);
+    spin_unlock(&nothing, flags);
+    return error;
+}
+
+void thread_interrupt(struct thread *t)
+{
+    uint64_t flags = spin_lock(&lock);
+    t->interrupted = 1;
+    if (t->state == THREAD_BLOCKED && t->interruptible) {
+        remove(t->queue, t);
+        make_ready(t);
+    }
+    spin_unlock(&lock, flags);
 }
 
 void wake_one(struct thread_queue *q)
@@ -303,6 +380,9 @@ void sched_tick(void)
     struct cpu *cpu = this_cpu();
     if (!cpu->current)                  // avant sched_init
         return;
+    // Tout le battement est compté à celui qu'il interrompt : c'est faux à chaque
+    // fois, mais juste en moyenne
+    __atomic_fetch_add(&cpu->current->ticks, 1, __ATOMIC_RELAXED);
     if (cpu->number == 0) {             // un seul processeur réveille les dormeurs
         uint64_t flags = spin_lock(&lock);
         while (sleepers && sleepers->wake_tick <= timer_ticks()) {
@@ -349,7 +429,9 @@ void sched_init(void)
     struct cpu *cpu = this_cpu();
     main_thread.id = next_id++;
     interrupts_set_handler(VECTOR_WAKE, on_wake);
-    cpu->idle = new_thread("idle", idle, 0);
+    cpu->idle = thread_prepare("idle", idle, 0);
+    if (!cpu->idle)
+        panic("out of memory for a thread");
     cpu->slice = SLICE_TICKS;
     cpu->current = &main_thread;
     thread_create("reaper", reaper, 0);

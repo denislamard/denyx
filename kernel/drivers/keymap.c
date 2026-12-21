@@ -4,15 +4,17 @@
 // dit si la touche est relâchée. Les touches ajoutées après 1984 envoient
 // d'abord 0xE0. C'est à nous de suivre l'état de Maj, Ctrl et AltGr.
 #include "drivers/keymap.h"
+#include "syscall.h"
 
 #define RELEASED    0x80
 #define EXTENDED    0xE0                // le code suivant est une touche ajoutée
 #define PAUSE       0xE1                // deux codes suivent, à ignorer
 
 enum {
-    KEY_BACKSPACE = 0x0E, KEY_TAB = 0x0F, KEY_ENTER = 0x1C, KEY_CTRL = 0x1D,
+    KEY_ESCAPE = 0x01, KEY_BACKSPACE = 0x0E, KEY_TAB = 0x0F, KEY_ENTER = 0x1C, KEY_CTRL = 0x1D,
     KEY_LEFT_SHIFT = 0x2A, KEY_RIGHT_SHIFT = 0x36, KEY_ALT = 0x38,
     KEY_SPACE = 0x39, KEY_CAPS_LOCK = 0x3A, KEY_PAD_SLASH = 0x35,
+    KEY_F1 = 0x3B, KEY_F6 = 0x40,
 };
 
 // Des touches dont les numéros se suivent, avec leurs caractères : seules, avec
@@ -29,9 +31,20 @@ static const struct {
     { 0x47, 13, u"789-456+1230.", u"789-456+1230.", u"             " },
     { 0x56,  1, u"<",             u">",            u" " },
 };
+
+// Les touches sans caractère, qui suivent toutes 0xE0
+static const struct {
+    uint8_t key;
+    uint32_t code;
+} others[] = {
+    { 0x48, KEY_UP }, { 0x50, KEY_DOWN }, { 0x4B, KEY_LEFT }, { 0x4D, KEY_RIGHT },
+    { 0x47, KEY_HOME }, { 0x4F, KEY_END }, { 0x53, KEY_DELETE },
+    { 0x49, KEY_PAGE_UP }, { 0x51, KEY_PAGE_DOWN },
+};
+
 #define DEAD_KEY 0x1A                   // ^ et ¨ attendent la lettre suivante
 
-static int left_shift, right_shift, ctrl, altgr, caps_lock;
+static int left_shift, right_shift, ctrl, alt, altgr, caps_lock;
 static int extended, to_skip;
 static uint32_t accent;                 // accent en attente, 0 = aucun
 
@@ -105,6 +118,8 @@ int keymap_decode(uint8_t code, uint32_t out[2])
     case KEY_ALT:
         if (added)                      // Alt de droite = AltGr
             altgr = pressed;
+        else
+            alt = pressed;
         return 0;
     case KEY_CAPS_LOCK:
         caps_lock ^= pressed;
@@ -113,13 +128,28 @@ int keymap_decode(uint8_t code, uint32_t out[2])
     if (!pressed)
         return 0;
 
+    if (alt && !added && key >= KEY_F1 && key <= KEY_F6) {
+        out[0] = KEY_CONSOLE + key - KEY_F1;
+        return 1;
+    }
     uint32_t c;
     if (key == KEY_ENTER)
         c = '\n';
-    else if (added)                     // flèches, Suppr... : pas encore utilisées
-        c = key == KEY_PAD_SLASH ? '/' : 0;
+    else if (added && key != KEY_PAD_SLASH) {       // flèches, Suppr...
+        for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++)
+            if (others[i].key == key) {
+                out[0] = others[i].code;
+                if (alt && (out[0] == KEY_LEFT || out[0] == KEY_RIGHT))
+                    out[0] = out[0] == KEY_LEFT ? KEY_CONSOLE_PREVIOUS : KEY_CONSOLE_NEXT;
+                return 1;
+            }
+        return 0;
+    } else if (added)
+        c = '/';
     else if (key == KEY_BACKSPACE)
         c = '\b';
+    else if (key == KEY_ESCAPE)
+        c = 27;
     else if (key == KEY_TAB)
         c = '\t';
     else if (key == KEY_SPACE)
@@ -138,7 +168,7 @@ int keymap_decode(uint8_t code, uint32_t out[2])
         accent = c;
         return 0;
     }
-    if (!mark || c == '\b') {           // Retour arrière annule un accent
+    if (!mark || c == '\b' || c == 27) {    // Retour arrière et Échap annulent un accent
         out[0] = c;
         return !mark;
     }

@@ -1,4 +1,4 @@
-# os-fi : makefile maître. Il ne compile rien, il appelle les briques.
+# denyx : makefile maître. Il ne compile rien, il appelle les briques.
 #   make             construit toutes les briques dans build/
 #   make boot        construit une seule brique
 #   make run         démarre QEMU (firmware OVMF) dans une fenêtre
@@ -12,21 +12,32 @@
 #   make test-usb-keyboard  la même phrase sur un clavier USB, derrière un hub
 #   make test-usb-hotplug  branche et débranche des claviers USB
 #   make test-no-keyboard  démarre sans clavier PS/2
-#   make image       fabrique build/os-fi.img, l'image pour clé USB
+#   make test-files  vérifie les fichiers et les dossiers
+#   make test-usb-disk  lit toute une clé USB et vérifie les données
+#   make test-usb-late  branche la clé après le démarrage
+#   make test-no-root   démarre sans partition système : console de secours
+#   make test-ext2      écrit des fichiers sur la partition ext2, Linux vérifie
+#   make test-shell  tape des commandes dans le shell
+#   make test-login  crée un compte au premier démarrage, puis rentre
+#   make test-init   vérifie init et ses services
+#   make test-user   éprouve les processus et les appels système
+#   make test-libc   vérifie la libc : printf, strtol, qsort, FILE, le temps...
+#   make test-network   éprouve le réseau (DHCP, ping, UDP, TCP) avec la carte igb
+#   make test-usb-network  un téléphone en partage de connexion USB (RNDIS)
+#   make image       fabrique build/denyx.img, l'image pour clé USB
 #   make usb DEV=/dev/sdX   écrit cette image sur une clé USB (efface la clé)
-#   make run-image   comme run, mais démarre sur l'image, vue comme une clé USB
-#   make test-image  comme test, mais sur l'image
 #   make clean       efface build/
 #   make V=1         montre les commandes complètes (avec toutes les cibles)
 #
 # Contrat d'une brique : un dossier avec un makefile qui
 #   - inclut ../common.mk
 #   - range ses fichiers intermédiaires dans $(BUILD)/<brique>
-#   - pose dans $(ESP) ce qui doit se trouver sur le disque de démarrage
+#   - pose dans $(ESP) ce qui va sur la partition de démarrage ; ce qui va sur la
+#     partition système passe par la brique rootfs, dans $(ROOTFS)
 include common.mk
 
-# Ajouter une brique = créer son dossier et l'inscrire ici (user...)
-MODULES = boot kernel
+# Ajouter une brique = créer son dossier et l'inscrire ici
+MODULES = boot kernel libc ssl user rootfs
 
 all: $(MODULES)
 
@@ -35,25 +46,33 @@ all: $(MODULES)
 $(MODULES):
 	@$(MAKE) -C $@
 
-image: $(MODULES)
-	@$(MAKE) -C usb
+# rootfs assemble /bin avec les programmes que user fabrique
+rootfs: user
+# ... et les programmes se lient à la bibliothèque de libc, et à BearSSL pour https
+user: libc ssl
+ssl: libc
 
-run test test-memory test-smp test-sched test-keyboard test-usb-keyboard test-usb-hotplug test-no-keyboard test-crash: $(MODULES)
+image: $(MODULES)
+	@$(MAKE) -C usbkey
+
+# Tout démarre sur l'image, vue comme une clé USB
+TESTS = test test-memory test-smp test-sched test-keyboard test-usb-keyboard \
+        test-usb-hotplug test-no-keyboard test-files test-shell test-shell-language \
+        test-edit test-jobs test-login test-init test-user test-libc \
+        test-usb-disk test-usb-late test-no-root test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-consoles \
+        test-network test-usb-network test-crash
+run $(TESTS): image
 	@$(MAKE) -C qemu $@
 
 # Sans DEV, affiche les disques USB branchés. Les vérifications sont dans le
 # script. Pas de « sudo make » : le script demande sudo juste pour écrire.
 usb: image
-	@usb/write_usb.sh $(IMG) '$(DEV)'
-
-run-image test-image: image
-	@$(MAKE) -C qemu $@
+	@usbkey/write_usb.sh $(IMG) '$(DEV)'
 
 clean:
 	$(call say,CLEAN,$(BUILD))
 	$(Q)rm -rf $(BUILD)
 
 # .PHONY : ce sont des noms de commandes, pas des fichiers. Indispensable ici,
-# car « boot », « kernel » et « usb » sont aussi des dossiers qui existent.
-.PHONY: all $(MODULES) image usb run test test-memory test-smp test-sched test-keyboard \
-        test-usb-keyboard test-usb-hotplug test-no-keyboard test-crash run-image test-image clean
+# car « boot », « kernel » et « user » sont aussi des dossiers qui existent.
+.PHONY: all $(MODULES) image usb run $(TESTS) clean

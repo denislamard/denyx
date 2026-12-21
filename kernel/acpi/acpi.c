@@ -76,6 +76,11 @@ int acpi_init(uint64_t address)
 
 const void *acpi_find(const char *signature)
 {
+    return acpi_find_next(signature, 0);
+}
+
+const void *acpi_find_next(const char *signature, int n)
+{
     if (!root)
         return 0;
     const uint8_t *entry = (const uint8_t *)(root + 1);
@@ -84,8 +89,20 @@ const void *acpi_find(const char *signature)
         uint64_t address = 0;       // les adresses ne sont pas alignées
         memcpy(&address, entry, entry_size);
         const struct acpi_header *t = map_table(address);
-        if (t && same(t->signature, signature, 4) && table_ok(t))
+        if (t && same(t->signature, signature, 4) && table_ok(t) && n-- == 0)
             return t;
     }
     return 0;
+}
+
+const struct acpi_header *acpi_dsdt(void)
+{
+    const struct acpi_header *fadt = acpi_find("FACP");
+    uint64_t address = 0;
+    if (fadt && fadt->length >= 148)            // l'adresse sur 64 bits, si elle existe
+        memcpy(&address, (const uint8_t *)fadt + 140, 8);
+    if (!address && fadt && fadt->length >= 44)
+        memcpy(&address, (const uint8_t *)fadt + 40, 4);
+    const struct acpi_header *t = map_table(address);
+    return t && same(t->signature, "DSDT", 4) && table_ok(t) ? t : 0;
 }

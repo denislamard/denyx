@@ -99,7 +99,7 @@ enum {
 
 // Les types de canaux, dans leur contexte
 #define ENDPOINT_CONTROL 4
-#define ENDPOINT_INTERRUPT_IN 7
+#define ENDPOINT_IN 4                   // à ajouter au type, 2 ou 3, pour l'arrivée
 
 #define CONTROL_CHANNEL 1               // numéro du canal de commande
 
@@ -140,6 +140,11 @@ static void free_page(const void *address)
 {
     if (address)
         pmm_free(virt_to_phys(address), 1);
+}
+
+static int channel_number(const struct usb_channel *h)
+{
+    return h->endpoint * 2 + h->in;
 }
 
 static uint64_t deadline(uint32_t ms)
@@ -197,14 +202,32 @@ static void on_transfer(struct xhci *c, uint64_t trb, uint32_t status, uint32_t 
             d->missing = missing;
         else if (code != CODE_SUCCESS || trb == d->status_trb)
             d->transfer_code = code;
-    } else if (channel == d->endpoint * 2 + 1) {
-        if (code == CODE_SUCCESS || code == CODE_SHORT_PACKET) {
-            d->channel_errors = 0;
-            usb_receive(d, d->packet_size - (int)missing);
-            xhci_listen(d);
-        } else
-            d->channel_broken = 1;
+        return;
     }
+    struct usb_channel *h = d->channels;
+    while (h < d->channels + d->channel_count && channel_number(h) != channel)
+        h++;
+    if (h == d->channels + d->channel_count)
+        return;
+    if (h->type == CHANNEL_BULK && h->listening) {
+        if (trb != h->trb)
+            return;
+        h->listening = 0;
+        int ok = code == CODE_SUCCESS || code == CODE_SHORT_PACKET;
+        if (!ok)
+            d->channel_broken = 1;
+        usb_network_receive(d, ok ? (int)(h->trb_length - missing) : -1);
+    } else if (h->type == CHANNEL_BULK) {
+        if (trb == h->trb) {
+            h->missing = missing;
+            h->code = code;
+        }
+    } else if (code == CODE_SUCCESS || code == CODE_SHORT_PACKET) {
+        d->channel_errors = 0;
+        usb_receive(d, h->packet_size - (int)missing);
+        xhci_listen(d);
+    } else
+        d->channel_broken = 1;
 }
 
 static void process_events(struct xhci *c)
@@ -317,14 +340,16 @@ static void select_contexts(struct usb_device *d, uint32_t which)
 static void describe_channel(volatile uint32_t *context, int type, int packet_size,
                              int burst, int interval, const struct ring *r)
 {
-    int bytes = packet_size * (burst + 1);
+    // Ce qu'un canal à intervalles réguliers peut prendre à chaque fois
+    uint32_t bytes = type == ENDPOINT_IN + CHANNEL_INTERRUPT
+                   ? (uint32_t)(packet_size * (burst + 1)) : 0;
     context[0] = (uint32_t)interval << 16;
     context[1] = 3u << 1 | (uint32_t)type << 3 | (uint32_t)burst << 8     // 3 essais
                | (uint32_t)packet_size << 16;
     uint64_t start = ring_position(r) | r->cycle;
     context[2] = (uint32_t)start;
     context[3] = (uint32_t)(start >> 32);
-    context[4] = type == ENDPOINT_CONTROL ? 8 : (uint32_t)bytes << 16 | (uint32_t)packet_size;
+    context[4] = type == ENDPOINT_CONTROL ? 8 : bytes << 16 | (uint32_t)packet_size;
 }
 
 int xhci_add_device(struct usb_device *d)
@@ -340,8 +365,7 @@ int xhci_add_device(struct usb_device *d)
     }
     d->input = new_page();
     d->output = new_page();
-    if (!data || !d->input || !d->output || !ring_init(&d->control_ring)
-        || !ring_init(&d->channel_ring))
+    if (!data || !d->input || !d->output || !ring_init(&d->control_ring))
         return CODE_TIMEOUT;
 
     int code = command(c, 0, TYPE(TRB_ENABLE_SLOT)
@@ -380,7 +404,8 @@ void xhci_forget_device(struct usb_device *d)
     if (d->output)
         pmm_free(d->output, 1);
     free_page((const void *)d->control_ring.entries);
-    free_page((const void *)d->channel_ring.entries);
+    for (int i = 0; i < d->channel_count; i++)
+        free_page((const void *)d->channels[i].ring.entries);
 }
 
 int xhci_set_packet_size(struct usb_device *d, int size)
@@ -393,21 +418,30 @@ int xhci_set_packet_size(struct usb_device *d, int size)
 
 int xhci_configure(struct usb_device *d)
 {
-    int channel = d->endpoint * 2 + 1;  // les canaux d'arrivée sont impairs
     volatile uint32_t *in = input_context(d, 0), *out = phys_to_virt(d->output);
-
-    select_contexts(d, 1u | 1u << channel);
+    uint32_t which = 1;
+    int highest = 0;
+    for (int i = 0; i < d->channel_count; i++) {
+        struct usb_channel *h = &d->channels[i];
+        int n = channel_number(h);
+        if (!ring_init(&h->ring))
+            return CODE_TIMEOUT;
+        describe_channel(input_context(d, n), h->type + (h->in ? ENDPOINT_IN : 0),
+                         h->packet_size, h->burst, h->interval, &h->ring);
+        which |= 1u << n;
+        if (n > highest)
+            highest = n;
+    }
+    select_contexts(d, which);
     for (int i = 0; i < 3; i++)
         in[i] = out[i];
-    in[0] = (in[0] & ~(31u << 27)) | (uint32_t)channel << 27;
+    in[0] = (in[0] & ~(31u << 27)) | (uint32_t)highest << 27;
     if (d->port_count) {                // un hub
         in[0] |= 1u << 26;
         in[1] = (in[1] & 0x00FFFFFF) | (uint32_t)d->port_count << 24;
         if (d->speed == SPEED_HIGH)
             in[2] |= (uint32_t)d->think_time << 16;
     }
-    describe_channel(input_context(d, channel), ENDPOINT_INTERRUPT_IN, d->packet_size,
-                     d->burst, d->interval, &d->channel_ring);
     return device_command(d, TRB_CONFIGURE, d->input, 0);
 }
 
@@ -455,20 +489,59 @@ int usb_request(struct usb_device *d, uint8_t type, uint8_t request,
 
 void xhci_listen(struct usb_device *d)
 {
-    ring_add(&d->channel_ring, virt_to_phys(d->channel_data), (uint32_t)d->packet_size,
+    struct usb_channel *h = &d->channels[0];
+    ring_add(&h->ring, virt_to_phys(d->channel_data), (uint32_t)h->packet_size,
              TYPE(TRB_NORMAL) | ON_SHORT | ON_COMPLETION);
-    ring_doorbell(d->controller, d->slot, d->endpoint * 2 + 1);
+    ring_doorbell(d->controller, d->slot, channel_number(h));
+}
+
+void xhci_listen_bulk(struct usb_device *d, int channel, uint64_t address, uint32_t length)
+{
+    struct usb_channel *h = &d->channels[channel];
+    if (d->controller->problem)
+        return;
+    h->listening = 1;
+    h->trb_length = length;
+    h->trb = ring_position(&h->ring);
+    ring_add(&h->ring, address, length, TYPE(TRB_NORMAL) | ON_SHORT | ON_COMPLETION);
+    ring_doorbell(d->controller, d->slot, channel_number(h));
+}
+
+int usb_clear_halt(struct usb_device *d, int channel)
+{
+    struct usb_channel *h = &d->channels[channel];
+    recover(d, channel_number(h), &h->ring, 0);
+    // Le périphérique doit lui aussi repartir de zéro : CLEAR_FEATURE(HALT)
+    return usb_request(d, 0x02, 1, 0, (uint16_t)(h->endpoint | (h->in ? 0x80 : 0)), 0) >= 0;
 }
 
 int xhci_restart_channel(struct usb_device *d)
 {
-    // Le périphérique doit lui aussi repartir de zéro : CLEAR_FEATURE(HALT)
-    int code = recover(d, d->endpoint * 2 + 1, &d->channel_ring, 0);
-    if (code != CODE_SUCCESS
-        || usb_request(d, 0x02, 1, 0, (uint16_t)(0x80 | d->endpoint), 0) < 0)
+    if (!usb_clear_halt(d, 0))
         return 0;
     xhci_listen(d);
     return 1;
+}
+
+int usb_bulk(struct usb_device *d, int channel, uint64_t address, uint32_t length)
+{
+    struct xhci *c = d->controller;
+    struct usb_channel *h = &d->channels[channel];
+    d->transfer_code = 0;
+    if (c->problem)
+        return -1;
+    h->code = 0;
+    h->trb = ring_position(&h->ring);
+    ring_add(&h->ring, address, length, TYPE(TRB_NORMAL) | ON_SHORT | ON_COMPLETION);
+    ring_doorbell(c, d->slot, channel_number(h));
+    int code = wait_code(c, &h->code, 5000);
+    d->transfer_code = code;
+    if (code == CODE_SUCCESS || code == CODE_SHORT_PACKET)
+        return (int)(length - h->missing);
+    if (code != CODE_STALL)             // sinon, à l'appelant de débloquer
+        recover(d, channel_number(h), &h->ring, code == CODE_TIMEOUT);
+    d->transfer_code = code;
+    return -1;
 }
 
 // ── Les ports ──

@@ -6,7 +6,9 @@
 #include "arch/x86_64/interrupts.h"
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/lapic.h"
+#include "arch/x86_64/user_mode.h"
 #include "lib/kprintf.h"
+#include "proc/process.h"
 #include "sched/scheduler.h"
 
 #define EXCEPTIONS     32
@@ -57,8 +59,17 @@ void interrupts_set_handler(int vector, interrupt_handler handler)
 // Appelée par entry.asm pour chaque exception et chaque interruption
 void interrupt_dispatch(struct interrupt_frame *f)
 {
+    // Ces trois-là utilisent une pile de secours, d'où on ne peut pas s'endormir.
+    // Elles signalent une panne du noyau ou du matériel, pas du programme.
+    int grave = f->vector == 2 || f->vector == 8 || f->vector == 18;
+    int from_program = (f->cs & 3) && !grave;
+    if (from_program)
+        user_mode_protect();
+
     if (handlers[f->vector])
         handlers[f->vector](f);
+    else if (f->vector < EXCEPTIONS && from_program)
+        process_fault(f);
     else if (f->vector < EXCEPTIONS)
         exception_report(f);
     else if (f->vector != VECTOR_SPURIOUS)
@@ -70,4 +81,6 @@ void interrupt_dispatch(struct interrupt_frame *f)
         lapic_end_of_interrupt();
     if (f->vector >= EXCEPTIONS)
         sched_after_interrupt();
+    if (from_program)
+        process_before_user(f);
 }

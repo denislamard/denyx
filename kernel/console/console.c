@@ -1,67 +1,163 @@
 // kernel/console/console.c : du texte à l'écran, pixel par pixel
 //
-// L'écran est découpé en cases. On garde en mémoire ce que contient chaque
-// case, pour ne jamais RELIRE le framebuffer : sur un vrai PC, c'est très
-// lent. Pour défiler, on compare chaque case à celle du dessous et on ne
-// redessine que les différences.
+// L'écran est découpé en cases. On garde en mémoire ce que contient chaque case, pour
+// ne jamais RELIRE le framebuffer : sur un vrai PC, c'est très lent. Écrire, défiler
+// ou changer de console ne touche que cette mémoire. `shown` dit ce qui est vraiment à
+// l'écran : console_draw le compare et ne dessine que les différences.
 #include "console/console.h"
 #include "console/font.h"
+#include "lib/kprintf.h"
+#include "lib/memory.h"
+#include "mm/heap.h"
 
 #define MAX_COLUMNS 320     // 2559 pixels, la plus grande largeur sans grossir
 #define MAX_ROWS    200
 #define MIN_COLUMNS 160
+#define MAX_NUMBERS 8       // dans une séquence
+
+enum { BOLD = 1, UNDERLINED = 2, CURSOR = 4 };
 
 struct cell {
-    uint8_t glyph, color;
+    uint16_t glyph;
+    uint8_t colors;         // le texte, plus 16 fois le fond
+    uint8_t style;
+};
+#define NORMAL_COLORS (WHITE | BLACK << 4)
+
+struct console {
+    struct cell *cells;                 // 0 = pas de mémoire, ou pas d'écran
+    struct cell *other;                 // le second écran, échangé avec cells
+    int second;                         // le second est en service
+    uint32_t col, row, first_col, first_row, saved_col, saved_row;
+    uint8_t text, paper, style, reversed;
+    int cursor_wanted;
+    uint32_t drawn_cursor;              // la ligne où il a été dessiné
+    // Une séquence en cours de lecture
+    enum { TEXT, ESCAPE, NUMBERS, IGNORED } state;
+    uint32_t numbers[MAX_NUMBERS];
+    int index, private;
+    // Un caractère en cours de lecture
+    uint32_t unicode, smallest;
+    int remaining;                      // octets encore attendus
 };
 
-static struct cell cells[MAX_ROWS][MAX_COLUMNS];
+static struct console consoles[CONSOLE_COUNT];
+static struct cell first_cells[MAX_ROWS * MAX_COLUMNS];     // avant kmalloc
+static struct cell shown[MAX_ROWS * MAX_COLUMNS];
+static int active;
+static uint32_t dirty_first = MAX_ROWS, dirty_last;         // lignes à comparer
+
 static uint8_t *screen;             // 0 = pas d'écran
 static uint32_t pitch;              // octets entre deux lignes de pixels
 static uint32_t scale;              // 1 pixel de la police = scale² à l'écran
-static uint32_t columns, rows, col, row;
-static uint8_t blank, color;
-static uint32_t palette[6];
+static uint32_t columns, rows;
+static struct cell blank;
 
-static const uint32_t rgb[6] = {    // 0xRRVVBB, dans l'ordre de enum color
-    0xE6E6E6, 0x909090, 0x50D070, 0xF0D050, 0xFF5050, 0x60A8FF,
+int (*console_of_caller)(void);
+
+static uint32_t palette[16];
+static const uint32_t rgb[16] = {   // 0xRRVVBB
+    0x000000, 0xFF5050, 0x50D070, 0xF0D050, 0x60A8FF, 0xD080E0, 0x50C8D0, 0xE6E6E6,
+    0x909090, 0xFF9090, 0x90F0A0, 0xFFF090, 0xA0D0FF, 0xF0B0FF, 0x90F0F0, 0xFFFFFF,
 };
 
-static void draw_cell(uint32_t l, uint32_t c)
-{
-    const struct cell *b = &cells[l][c];
-    const uint8_t *bitmap = font_bitmap(b->glyph);
-    uint32_t ink = palette[b->color];
-    uint8_t *p = screen + (uint64_t)l * GLYPH_H * scale * pitch + c * GLYPH_W * scale * 4;
+// ── Dessiner ──
 
-    for (uint32_t y = 0; y < GLYPH_H * scale; y++, p += pitch) {
-        uint8_t bits = bitmap[y / scale];
-        volatile uint32_t *pixel = (volatile uint32_t *)p;
-        for (int x = 7; x >= 0; x--)
-            for (uint32_t e = 0; e < scale; e++)
-                *pixel++ = bits >> x & 1 ? ink : 0;
+// Des cases qui se suivent, une ligne de pixels après l'autre : l'écran reçoit les
+// pixels dans l'ordre, ce que le processeur sait regrouper
+static void draw_cells(uint32_t l, uint32_t from, uint32_t to)
+{
+    const struct cell *cells = shown + l * columns;
+    uint8_t *line = screen + (uint64_t)l * GLYPH_H * scale * pitch + from * GLYPH_W * scale * 4;
+    for (uint32_t y = 0; y < GLYPH_H * scale; y++, line += pitch) {
+        volatile uint32_t *pixel = (volatile uint32_t *)line;
+        uint32_t font_line = y / scale;
+        for (uint32_t c = from; c < to; c++) {
+            const struct cell *b = &cells[c];
+            uint32_t ink = palette[b->colors & 15], paper = palette[b->colors >> 4];
+            uint8_t bits = font_bitmap(b->glyph, b->style & BOLD)[font_line];
+            if ((b->style & CURSOR && font_line >= GLYPH_H - 2)
+                || (b->style & UNDERLINED && font_line == GLYPH_H - 2))
+                bits = 0xFF;
+            for (int x = 7; x >= 0; x--)
+                for (uint32_t e = 0; e < scale; e++)
+                    *pixel++ = bits >> x & 1 ? ink : paper;
+        }
     }
 }
 
-static void set_cell(uint32_t l, uint32_t c, struct cell b)
+static int same(struct cell a, struct cell b)
 {
-    if (cells[l][c].glyph == b.glyph && cells[l][c].color == b.color)
-        return;
-    cells[l][c] = b;
-    draw_cell(l, c);
+    return a.glyph == b.glyph && a.colors == b.colors && a.style == b.style;
 }
 
-static void newline(void)
+static void touch(uint32_t first, uint32_t last)
 {
-    col = 0;
-    if (++row < rows)
+    if (first < dirty_first)
+        dirty_first = first;
+    if (last > dirty_last)
+        dirty_last = last;
+}
+
+void console_draw(void)
+{
+    struct console *k = &consoles[active];
+    if (!screen || !k->cells)
         return;
-    row = rows - 1;
-    for (uint32_t l = 0; l + 1 < rows; l++)
-        for (uint32_t c = 0; c < columns; c++)
-            set_cell(l, c, cells[l + 1][c]);
-    for (uint32_t c = 0; c < columns; c++)
-        set_cell(row, c, (struct cell){ blank, WHITE });
+    touch(k->drawn_cursor, k->drawn_cursor);
+    touch(k->row, k->row);
+    k->drawn_cursor = k->row;
+    uint32_t cursor_col = k->col < columns ? k->col : columns - 1;
+    for (uint32_t l = dirty_first; l <= dirty_last; l++) {
+        uint32_t from = 0, to = 0;      // des cases à dessiner ensemble
+        for (uint32_t c = 0; c < columns; c++) {
+            struct cell wanted = k->cells[l * columns + c];
+            if (k->cursor_wanted && l == k->row && c == cursor_col)
+                wanted.style |= CURSOR;
+            if (same(wanted, shown[l * columns + c]))
+                continue;
+            shown[l * columns + c] = wanted;
+            if (c != to) {
+                draw_cells(l, from, to);
+                from = c;
+            }
+            to = c + 1;
+        }
+        draw_cells(l, from, to);
+    }
+    dirty_first = MAX_ROWS;
+    dirty_last = 0;
+    // Le processeur regroupe les pixels avant de les envoyer : les faire partir
+    __asm__ volatile ("sfence" : : : "memory");
+}
+
+int console_active(void)
+{
+    return __atomic_load_n(&active, __ATOMIC_ACQUIRE);
+}
+
+void console_show(int console)
+{
+    if (console < 0 || console >= CONSOLE_COUNT || (screen && !consoles[console].cells))
+        return;
+    __atomic_store_n(&active, console, __ATOMIC_RELEASE);
+    if (screen)
+        touch(0, rows - 1);
+    console_draw();
+}
+
+// ── Préparer ──
+static void clear(struct cell *cells)
+{
+    for (uint32_t i = 0; i < columns * rows; i++)
+        cells[i] = blank;
+}
+
+static void reset(struct console *k)
+{
+    k->text = WHITE;
+    k->paper = BLACK;
+    k->style = k->reversed = 0;
 }
 
 void console_init(const struct boot_info *bi)
@@ -85,16 +181,19 @@ void console_init(const struct boot_info *bi)
     if (columns == 0 || rows == 0)
         return;
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 16; i++) {
         uint32_t r = rgb[i] >> 16, v = rgb[i] >> 8 & 255, b = rgb[i] & 255;
         // BGRX : le bleu est le premier octet, donc le poids faible
         palette[i] = bi->format == PIXEL_BGRX ? r << 16 | v << 8 | b : b << 16 | v << 8 | r;
     }
 
-    blank = font_glyph(' ');
-    for (uint32_t l = 0; l < rows; l++)
-        for (uint32_t c = 0; c < columns; c++)
-            cells[l][c] = (struct cell){ blank, WHITE };
+    font_init();
+    blank = (struct cell){ font_glyph(' '), NORMAL_COLORS, 0 };
+    for (int i = 0; i < CONSOLE_COUNT; i++)
+        reset(&consoles[i]);
+    consoles[0].cells = first_cells;
+    clear(first_cells);
+    clear(shown);
 
     screen = (uint8_t *)bi->screen;
     for (uint32_t y = 0; y < bi->height; y++) {
@@ -104,15 +203,33 @@ void console_init(const struct boot_info *bi)
     }
 }
 
+void console_init_others(void)
+{
+    uint64_t size = columns * rows * sizeof(struct cell);
+    for (int i = 0; screen && i < CONSOLE_COUNT; i++) {
+        struct console *k = &consoles[i];
+        if (!k->cells && (k->cells = kmalloc(size)))
+            clear(k->cells);
+        k->other = kmalloc(size);       // sans lui, less écrit sur le premier écran
+    }
+}
+
 void console_set_screen(void *address)
 {
     if (screen)
         screen = address;
 }
 
+int console_current(void)
+{
+    return panic_in_progress() ? console_active() : console_of_caller ? console_of_caller() : 0;
+}
+
 void console_set_color(enum color c)
 {
-    color = c;
+    struct console *k = &consoles[console_current()];
+    reset(k);
+    k->text = (uint8_t)c;
 }
 
 void console_size(uint32_t *c, uint32_t *l, uint32_t *e)
@@ -122,62 +239,239 @@ void console_size(uint32_t *c, uint32_t *l, uint32_t *e)
     *e = scale;
 }
 
-static void put_char(uint32_t unicode)
+// ── Écrire dans la mémoire d'une console ──
+static void mark(const struct console *k, uint32_t first, uint32_t last)
+{
+    if (k == &consoles[active])
+        touch(first, last);
+}
+
+static struct cell new_cell(const struct console *k, uint16_t glyph)
+{
+    uint8_t text = k->reversed ? k->paper : k->text, paper = k->reversed ? k->text : k->paper;
+    return (struct cell){ glyph, (uint8_t)(text | paper << 4), k->style };
+}
+
+static void erase(struct console *k, uint32_t l, uint32_t from, uint32_t to)
+{
+    // Avec le fond actuel, comme les autres terminaux
+    struct cell empty = { blank.glyph, (uint8_t)(WHITE | k->paper << 4), 0 };
+    for (uint32_t c = from; c < to; c++)
+        k->cells[l * columns + c] = empty;
+    mark(k, l, l);
+}
+
+static void newline(struct console *k)
+{
+    k->col = 0;
+    if (++k->row < rows)
+        return;
+    k->row = rows - 1;
+    for (uint32_t l = 0; l + 1 < rows; l++)
+        memcpy(k->cells + l * columns, k->cells + (l + 1) * columns, columns * sizeof(struct cell));
+    for (uint32_t c = 0; c < columns; c++)
+        k->cells[k->row * columns + c] = blank;
+    mark(k, 0, rows - 1);
+}
+
+static void put_char(struct console *k, uint32_t unicode)
 {
     switch (unicode) {
     case '\n':
-        newline();
+        newline(k);
         return;
     case '\r':
-        col = 0;
+        k->col = 0;
         return;
     case '\b':                          // recule d'une case, sans effacer
-        if (col > 0)
-            col--;
-        else if (row > 0)
-            row--, col = columns - 1;
+        if (k->col > 0)
+            k->col--;
+        else if (k->row > 0)
+            k->row--, k->col = columns - 1;
         return;
     case '\t':
         do
-            put_char(' ');
-        while (col % 8);
+            put_char(k, ' ');
+        while (k->col % 8);
         return;
     }
     // On ne passe à la ligne qu'au caractère suivant : une ligne pleine suivie
     // de \n ne laisse pas de ligne vide
-    if (col == columns)
-        newline();
-    set_cell(row, col++, (struct cell){ font_glyph(unicode), color });
+    if (k->col == columns)
+        newline(k);
+    k->cells[k->row * columns + k->col++] = new_cell(k, font_glyph(unicode));
+    mark(k, k->row, k->row);
+}
+
+// ── Les séquences ──
+static void set_style(struct console *k)
+{
+    for (int i = 0; i <= k->index; i++) {
+        uint32_t n = k->numbers[i];
+        if (n == 0)
+            reset(k);
+        else if (n == 1)
+            k->style |= BOLD;
+        else if (n == 4)
+            k->style |= UNDERLINED;
+        else if (n == 7)
+            k->reversed = 1;
+        else if (n == 22)
+            k->style &= (uint8_t)~BOLD;
+        else if (n == 24)
+            k->style &= (uint8_t)~UNDERLINED;
+        else if (n == 27)
+            k->reversed = 0;
+        else if (n >= 30 && n <= 37)
+            k->text = (uint8_t)(n - 30);
+        else if (n == 39)
+            k->text = WHITE;
+        else if (n >= 40 && n <= 47)
+            k->paper = (uint8_t)(n - 40);
+        else if (n == 49)
+            k->paper = BLACK;
+        else if (n >= 90 && n <= 97)
+            k->text = (uint8_t)(n - 90 + 8);
+        else if (n >= 100 && n <= 107)
+            k->paper = (uint8_t)(n - 100 + 8);
+        else if (n == 38 || n == 48)    // 256 couleurs ou plus : nous ne les avons pas
+            i += i < k->index && k->numbers[i + 1] == 5 ? 2 : 4;
+    }
+}
+
+static void use_second_screen(struct console *k, int wanted)
+{
+    if (wanted == k->second || !k->other)
+        return;
+    struct cell *cells = k->cells;
+    k->cells = k->other;
+    k->other = cells;
+    k->second = wanted;
+    if (wanted) {
+        k->first_col = k->col;
+        k->first_row = k->row;
+        clear(k->cells);
+    }
+    k->col = wanted ? 0 : k->first_col;
+    k->row = wanted ? 0 : k->first_row;
+    reset(k);
+    mark(k, 0, rows - 1);
+}
+
+static uint32_t limit(uint32_t n, uint32_t count)       // de 1 à count, vers 0 à count - 1
+{
+    return (n < 1 ? 1 : n < count ? n : count) - 1;
+}
+
+static void run_sequence(struct console *k, char letter)
+{
+    uint32_t first = k->numbers[0], n = first ? first : 1;
+    uint32_t here = k->col < columns ? k->col : columns - 1;
+    if (k->private) {
+        int on = letter == 'h';
+        if (first == 25 && (on || letter == 'l'))
+            k->cursor_wanted = on;
+        if (first == 1049 && (on || letter == 'l'))
+            use_second_screen(k, on);
+        return;
+    }
+    switch (letter) {
+    case 'A': k->row -= n < k->row ? n : k->row; break;
+    case 'B': k->row = n < rows - 1 - k->row ? k->row + n : rows - 1; break;
+    case 'C': k->col = n < columns - 1 - here ? here + n : columns - 1; break;
+    case 'D': k->col = here - (n < here ? n : here); break;
+    case 'G': k->col = limit(n, columns); break;
+    case 'd': k->row = limit(n, rows); break;
+    case 'H': case 'f':
+        k->row = limit(n, rows);
+        k->col = limit(k->index ? k->numbers[1] : 1, columns);
+        break;
+    case 'J':
+        if (first == 0)
+            erase(k, k->row, k->col, columns);
+        if (first == 1)
+            erase(k, k->row, 0, here + 1);
+        for (uint32_t l = 0; l < rows; l++)
+            if (first == 2 || (first == 0 && l > k->row) || (first == 1 && l < k->row))
+                erase(k, l, 0, columns);
+        break;
+    case 'K':
+        erase(k, k->row, first ? 0 : k->col, first == 1 ? here + 1 : columns);
+        break;
+    case 's':
+        k->saved_col = k->col;
+        k->saved_row = k->row;
+        break;
+    case 'u':
+        k->col = k->saved_col;
+        k->row = k->saved_row;
+        break;
+    case 'm': set_style(k); break;
+    }
+}
+
+// Renvoie 1 si cet octet fait partie d'une séquence
+static int read_sequence(struct console *k, char byte)
+{
+    if (k->state == TEXT) {
+        if (byte != 27)
+            return 0;
+        k->state = ESCAPE;
+    } else if (k->state == ESCAPE) {
+        k->state = byte == '[' ? NUMBERS : TEXT;
+        k->index = k->private = 0;
+        k->numbers[0] = 0;
+    } else if (byte >= '0' && byte <= '9') {
+        if (k->numbers[k->index] < 10000)
+            k->numbers[k->index] = k->numbers[k->index] * 10 + (uint32_t)(byte - '0');
+    } else if (byte == ';') {
+        if (k->index + 1 < MAX_NUMBERS)
+            k->numbers[++k->index] = 0;
+        else
+            k->state = IGNORED;         // trop longue : la lire sans la suivre
+    } else if (byte == '?')
+        k->private = 1;
+    else if (byte >= '@' || byte < ' ') {       // une lettre la termine
+        if (k->state == NUMBERS)
+            run_sequence(k, byte);
+        k->state = TEXT;
+    }
+    return 1;
 }
 
 // UTF-8 : un caractère occupe 1 à 4 octets. Le premier annonce la longueur
-// (110xxxxx = 2, 1110xxxx = 3, 11110xxx = 4), les suivants sont 10xxxxxx.
-void console_putc(char byte)
-{
-    static uint32_t unicode;
-    static int remaining;           // octets encore attendus
-    uint8_t o = (uint8_t)byte;
+// (110xxxxx = 2, 1110xxxx = 3, 11110xxx = 4), les suivants sont 10xxxxxx. Ce qui ne
+// suit pas cette règle devient U+FFFD, le « ? » en négatif.
+#define REPLACEMENT 0xFFFD
 
-    if (!screen)
-        return;
-    if ((o & 0xC0) == 0x80 && remaining > 0) {
-        unicode = unicode << 6 | (o & 0x3F);
-        if (--remaining == 0)
-            put_char(unicode);
+static void put_byte(struct console *k, char byte)
+{
+    uint8_t o = (uint8_t)byte;
+    if ((o & 0xC0) == 0x80 && k->remaining > 0) {
+        k->unicode = k->unicode << 6 | (o & 0x3F);
+        if (--k->remaining == 0)        // écrit avec plus d'octets qu'il n'en faut ?
+            put_char(k, k->unicode < k->smallest ? REPLACEMENT : k->unicode);
         return;
     }
-    if (remaining > 0) {            // séquence interrompue
-        remaining = 0;
-        put_char('?');
+    if (k->remaining > 0) {             // caractère interrompu
+        k->remaining = 0;
+        put_char(k, REPLACEMENT);
     }
     if (o < 0x80)
-        put_char(o);
+        put_char(k, o);
     else if ((o & 0xE0) == 0xC0)
-        unicode = o & 0x1F, remaining = 1;
+        k->unicode = o & 0x1F, k->remaining = 1, k->smallest = 0x80;
     else if ((o & 0xF0) == 0xE0)
-        unicode = o & 0x0F, remaining = 2;
+        k->unicode = o & 0x0F, k->remaining = 2, k->smallest = 0x800;
     else if ((o & 0xF8) == 0xF0)
-        unicode = o & 0x07, remaining = 3;
+        k->unicode = o & 0x07, k->remaining = 3, k->smallest = 0x10000;
     else
-        put_char('?');
+        put_char(k, REPLACEMENT);
+}
+
+void console_putc(int console, char byte)
+{
+    struct console *k = &consoles[console];
+    if (screen && k->cells && !read_sequence(k, byte))
+        put_byte(k, byte);
 }

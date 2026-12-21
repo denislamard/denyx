@@ -14,6 +14,7 @@
 #define PRESENT      (1ull << 0)
 #define WRITABLE     (1ull << 1)
 #define USER         (1ull << 2)        // accessible en ring 3
+#define GROUPED      (1ull << 3)        // écritures regroupées, pour l'écran
 #define NO_CACHE     (1ull << 4)        // pour les registres d'un périphérique
 #define HUGE_PAGE    (1ull << 7)        // page de 2 Mo
 #define NO_EXEC      (1ull << 63)
@@ -123,6 +124,22 @@ static void map_direct(uint64_t phys, uint64_t size)
     }
 }
 
+// L'écran est sur la carte graphique, loin du processeur. Sans cache, chaque pixel y part
+// tout seul, et défiler se voit. Avec GROUPED (« write-combining »), le processeur réunit
+// les pixels voisins et les envoie ensemble, des dizaines de fois plus vite. Le bit
+// choisit la 2e ligne d'un petit tableau, le PAT, où il faut d'abord écrire ce type.
+static void group_screen_writes(uint64_t phys, uint64_t size)
+{
+    for (uint64_t x = phys & ~(SIZE_2M - 1); x < phys + size; x += SIZE_2M)
+        *find_entry(kernel_space, DIRECT_BASE + x, 2, 0) |= GROUPED;
+}
+
+void vmm_init_cpu(void)
+{
+    const uint64_t write_combining = 1;
+    wrmsr(MSR_PAT, (rdmsr(MSR_PAT) & ~0xFF00ull) | write_combining << 8);
+}
+
 void *vmm_map_physical(uint64_t phys, uint64_t size)
 {
     uint64_t flags = spin_lock(&lock);
@@ -198,12 +215,15 @@ void vmm_init(const struct boot_info *bi)
         if (z[i].type != MEM_RESERVED && z[i].base + z[i].pages * PAGE_SIZE > end)
             end = z[i].base + z[i].pages * PAGE_SIZE;
     map_direct(0, end);
-    if (bi->format != PIXEL_NONE)
+    if (bi->format != PIXEL_NONE) {
         map_direct(bi->screen, (uint64_t)bi->pitch * bi->height);
+        group_screen_writes(bi->screen, (uint64_t)bi->pitch * bi->height);
+    }
     map_kernel(bi);
 
     // Garder pour l'instant la moitié basse du chargeur
     memcpy(pml4, phys_to_virt(read_cr3() & ADDRESS_MASK), UPPER_HALF * 8);
+    vmm_init_cpu();
     // Le firmware a pu marquer des pages « globales », que le processeur garde
     // en mémoire quand on change de tables. Couper CR4.PGE les fait oublier.
     write_cr4(read_cr4() & ~CR4_PGE);
@@ -222,6 +242,13 @@ void vmm_drop_identity(void)
 // on n'y met rien, pour provoquer une faute au lieu d'abîmer d'autres données.
 uint64_t vmm_new_stack(void)
 {
+    uint64_t pages[STACK_PAGES];
+    for (uint64_t i = 0; i < STACK_PAGES; i++)
+        if (!(pages[i] = pmm_alloc(1))) {
+            while (i-- > 0)
+                pmm_free(pages[i], 1);
+            return 0;
+        }
     uint64_t flags = spin_lock(&lock);
     uint64_t slot = 0;
     while (slot < MAX_STACKS && stack_used[slot])
@@ -232,11 +259,9 @@ uint64_t vmm_new_stack(void)
     if (slot >= stack_count)
         stack_count = slot + 1;
     uint64_t bottom = STACKS_BASE + slot * STACK_SLOT + PAGE_SIZE;
-    for (uint64_t i = 0; i < KERNEL_STACK_SIZE; i += PAGE_SIZE) {
-        uint64_t page = pmm_alloc(1);
-        if (!page || !map_page(kernel_space, bottom + i, page, MAP_WRITE))
+    for (uint64_t i = 0; i < STACK_PAGES; i++)
+        if (!map_page(kernel_space, bottom + i * PAGE_SIZE, pages[i], MAP_WRITE))
             panic("out of memory for a kernel stack");
-    }
     spin_unlock(&lock, flags);
     return bottom + KERNEL_STACK_SIZE;
 }
@@ -325,4 +350,109 @@ uint64_t vmm_unmap(uint64_t space, uint64_t virt)
     spin_unlock(&lock, flags);
     flush_everywhere(virt, 1);
     return phys;
+}
+
+// ── L'espace d'un programme ──
+uint64_t vmm_find(uint64_t space, uint64_t virt, int *rights)
+{
+    const uint64_t *e = find_entry(space, virt, 1, 0);
+    if (!e || !(*e & PRESENT))
+        return 0;
+    *rights = (*e & WRITABLE ? MAP_WRITE : 0) | (*e & USER ? MAP_USER : 0)
+            | (*e & NO_EXEC ? 0 : MAP_EXEC);
+    return *e & ADDRESS_MASK;
+}
+
+// Les tables sont recopiées, mais pas les pages. Plus personne n'a le droit d'y écrire :
+// le premier qui essaie fait une faute, et memory_touch lui donne alors sa copie. Une
+// copie à moitié faite reste une table valable : vmm_free_space sait la rendre.
+static int share_table(uint64_t from, uint64_t to, int level, int entries)
+{
+    uint64_t *old = phys_to_virt(from), *new = phys_to_virt(to);
+    for (int i = 0; i < entries; i++) {
+        if (!(old[i] & PRESENT))
+            continue;
+        if (level == 1) {
+            old[i] &= ~WRITABLE;
+            pmm_share(old[i] & ADDRESS_MASK);
+            new[i] = old[i];
+            continue;
+        }
+        uint64_t table = pmm_alloc_user();
+        if (!table)
+            return 0;
+        new[i] = table | (old[i] & ~ADDRESS_MASK);
+        if (!share_table(old[i] & ADDRESS_MASK, table, level - 1, 512))
+            return 0;
+    }
+    return 1;
+}
+
+uint64_t vmm_share_space(uint64_t space)
+{
+    uint64_t copy = vmm_new_space();
+    int ok = copy && share_table(space, copy, 4, UPPER_HALF);
+    vmm_switch(space);                      // oublier qu'on pouvait écrire
+    if (copy && !ok)
+        vmm_free_space(copy);
+    return ok ? copy : 0;
+}
+
+// Les autres processeurs n'ont rien retenu de cet espace : changer de thread recharge
+// CR3, ce qui leur fait tout oublier. Il suffit donc de prévenir celui-ci.
+static void forget_page(uint64_t virt)
+{
+    __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+}
+
+static uint64_t entry_rights(int rights)
+{
+    return PRESENT | (rights & MAP_WRITE ? WRITABLE : 0) | (rights & MAP_USER ? USER : 0)
+         | (rights & MAP_EXEC ? 0 : no_exec);
+}
+
+// La prochaine page présente à partir de *virt, ou 0. Passe d'un coup les tables qui
+// manquent : une zone peut être immense et presque vide.
+static uint64_t *next_page(uint64_t space, uint64_t *virt, uint64_t end)
+{
+    while (*virt < end) {
+        uint64_t *table = phys_to_virt(space);
+        int level = 4;
+        while (level > 1 && table[index_at(*virt, level)] & PRESENT)
+            table = phys_to_virt(table[index_at(*virt, level--)] & ADDRESS_MASK);
+        uint64_t *e = &table[index_at(*virt, level)];
+        if (level == 1 && *e & PRESENT)
+            return e;
+        uint64_t size = 1ull << (12 + 9 * (level - 1));
+        *virt = (*virt / size + 1) * size;
+    }
+    return 0;
+}
+
+void vmm_set_page(uint64_t space, uint64_t virt, uint64_t phys, int rights)
+{
+    *find_entry(space, virt, 1, 0) = phys | entry_rights(rights);
+    forget_page(virt);
+}
+
+void vmm_protect(uint64_t space, uint64_t start, uint64_t end, int rights)
+{
+    uint64_t *e;
+    for (uint64_t virt = start; (e = next_page(space, &virt, end)); virt += PAGE_SIZE) {
+        *e = (*e & ADDRESS_MASK) | entry_rights(rights);
+        forget_page(virt);
+    }
+}
+
+uint64_t vmm_clear(uint64_t space, uint64_t start, uint64_t end)
+{
+    uint64_t count = 0, *e;
+    for (uint64_t virt = start; (e = next_page(space, &virt, end)); virt += PAGE_SIZE) {
+        uint64_t phys = *e & ADDRESS_MASK;
+        *e = 0;
+        forget_page(virt);
+        pmm_free(phys, 1);
+        count++;
+    }
+    return count;
 }

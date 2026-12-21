@@ -1,0 +1,3 @@
+# /etc/hosts : des noms connus sans demander au serveur DNS
+# Une ligne par adresse : l'adresse, puis ses noms
+127.0.0.1   localhost denyx

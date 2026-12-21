@@ -1,10 +1,9 @@
 // kernel/console/line.c : lire une ligne tapée au clavier
 #include "console/line.h"
 #include "drivers/keyboard.h"
-#include "drivers/keymap.h"
 #include "lib/kprintf.h"
-
-#define CTRL_C 3
+#include "sched/scheduler.h"
+#include "syscall.h"
 
 // Le curseur est un simple « _ » : on l'écrit, puis on recule d'une case
 #define SHOW_CURSOR "_\b"
@@ -30,27 +29,21 @@ static int encode(uint32_t c, char bytes[4])
     return n;
 }
 
-static uint32_t read_character(void)
-{
-    static uint32_t pending[2];
-    static int count, next;
-    while (next == count) {
-        next = 0;
-        count = keymap_decode(keyboard_read_code(), pending);
-    }
-    return pending[next++];
-}
-
 int read_line(char *text, int size)
 {
     int length = 0;
     kprintf(SHOW_CURSOR);
     for (;;) {
-        uint32_t c = read_character();
-        if (c == '\n' || c == CTRL_C) {
-            kprintf(c == '\n' ? HIDE_CURSOR "\n" : "^C\n");
+        int64_t key = keyboard_read(0);
+        if (key < 0) {
+            kprintf(HIDE_CURSOR);
+            return key == KEYBOARD_NOT_OURS ? LINE_NOT_OURS : LINE_ABANDONED;
+        }
+        uint32_t c = (uint32_t)key;
+        if (c == '\n' || c == CTRL_C || (c == CTRL_D && length == 0)) {
+            kprintf(c == CTRL_C ? "^C\n" : HIDE_CURSOR "\n");
             text[length] = 0;
-            return c == '\n';
+            return c == '\n' ? LINE_READ : c == CTRL_D ? LINE_END : LINE_ABANDONED;
         }
         if (c == '\b') {
             if (length == 0)
@@ -63,11 +56,23 @@ int read_line(char *text, int size)
             continue;
         }
         char bytes[4];
-        int n = encode(c, bytes);
-        if (c < ' ' || length + n >= size)      // Tab et autres, ou ligne pleine
+        int n = encode(c, bytes);       // une flèche donne 3 octets, ignorés
+        if (c < ' ' || c >= KEY_UP || length + n >= size)      // Tab et autres, ou ligne pleine
             continue;
         for (int i = 0; i < n; i++)
             text[length++] = bytes[i];
         kprintf("%s" SHOW_CURSOR, bytes);
     }
+}
+
+int ctrl_c_pressed(void)
+{
+    if (thread_current()->interrupted)      // un programme nous a appelés
+        return 1;
+    while (keyboard_has_character())
+        if (keyboard_read(0) == CTRL_C) {
+            kprintf("^C\n");
+            return 1;
+        }
+    return 0;
 }
