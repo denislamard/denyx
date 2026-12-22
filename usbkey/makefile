@@ -7,7 +7,7 @@
 #                   build/esp/, c'est-à-dire le chargeur et le noyau, les seuls
 #                   fichiers que le firmware sait lire (2048 = 1 Mo, alignement)
 #   secteur 133120  partition système, 64 Mo en ext2 : le contenu de
-#                   build/rootfs/. Le noyau la reconnaît à son nom, OSFI-ROOT, et
+#                   build/rootfs/. Le noyau la reconnaît à son nom, DENYX-ROOT, et
 #                   la monte sur « / ». Il n'écrit dans aucune autre.
 # type=U : « EFI System Partition », le type que le firmware recherche.
 # mkfs.fat -s 1 : clusters de 512 octets, car FAT32 en exige au moins 65525.
@@ -36,16 +36,16 @@ $(IMG): $(CONTENT) $(RIGHTS) fill_fat32.py set_rights.py makefile ../common.mk
 	$(call say,IMG,$@)
 	$(Q)truncate -s 0 $(BOOT_PART)
 	$(Q)truncate -s 64M $(BOOT_PART)
-	$(Q)mkfs.fat -F 32 -s 1 -h 2048 -n OSFI-BOOT $(BOOT_PART) >/dev/null
+	$(Q)mkfs.fat -F 32 -s 1 -h 2048 -n DENYX-BOOT $(BOOT_PART) >/dev/null
 	$(Q)python3 fill_fat32.py $(BOOT_PART) $(ESP)
 	$(Q)truncate -s 0 $(ROOT_PART)
 	$(Q)truncate -s 64M $(ROOT_PART)
-	$(Q)mkfs.ext2 -q -b 4096 -m 0 -O ^dir_index,^resize_inode -L OSFI-ROOT \
+	$(Q)mkfs.ext2 -q -b 4096 -m 0 -O ^dir_index,^resize_inode -L DENYX-ROOT \
 	    -d $(ROOTFS) $(ROOT_PART)
 	$(Q)python3 set_rights.py $(ROOT_PART) $(ROOTFS) $(RIGHTS)
 	$(Q)truncate -s 0 $@
 	$(Q)truncate -s 130M $@
-	$(Q)printf 'label: gpt\nstart=2048, size=131072, type=U, name=OSFI-BOOT\nstart=133120, size=131072, type=L, name=OSFI-ROOT\n' | sfdisk -q $@
+	$(Q)printf 'label: gpt\nstart=2048, size=131072, type=U, name=DENYX-BOOT\nstart=133120, size=131072, type=L, name=DENYX-ROOT\n' | sfdisk -q $@
 	$(Q)dd if=$(BOOT_PART) of=$@ bs=1M seek=1 conv=notrunc,sparse status=none
 	$(Q)dd if=$(ROOT_PART) of=$@ bs=1M seek=65 conv=notrunc,sparse status=none
 

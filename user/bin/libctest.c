@@ -7,9 +7,14 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fenv.h>
+#include <inttypes.h>
+#include <locale.h>
 #include <fnmatch.h>
 #include <libgen.h>
 #include <limits.h>
+#include <math.h>
+#include <setjmp.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -68,7 +73,14 @@ static void test_printf(void)
     FORMAT("2.50|3|4", "%.2f|%.0f|%.0f", 2.5, 2.5001, 3.5);
     FORMAT("1.500000e+00|1.5E+10|-2.50e-03", "%e|%.1E|%.2e", 1.5, 1.5e10, -0.0025);
     FORMAT("0.0001|1e-05|123457|1.23457e+06|100", "%g|%g|%g|%g|%g", 0.0001, 0.00001, 123456.7, 1234567.0, 100.0);
-    FORMAT("inf|-inf|nan", "%f|%f|%f", 1.0 / 0.0, -1.0 / 0.0, __builtin_nan(""));
+    FORMAT("inf|-inf|nan", "%f|%f|%f", 1.0 / 0.0, -1.0 / 0.0, strtod("nan", 0));
+    FORMAT("0x1.8p+0|0x1p-1|-0x1.4p+3|0x0p+0", "%a|%a|%a|%a", 1.5, 0.5, -10.0, 0.0);
+    // Les chiffres exacts, jusqu'au dernier
+    FORMAT("1.0000000000000001e+300|0.10000000000000001|9.9999999999999992e+22",
+           "%.17g|%.17g|%.17g", 1e300, 0.1, 1e23);
+    FORMAT("4.9406564584124654e-324|99999999999999991611392", "%.17g|%.0f", 5e-324, 1e23);
+    FORMAT("0X1.99AP-4|0x2.0p+0|0x1.000p+0", "%.3A|%.1a|%.3a", 0.1, 1.97, 1.0);
+    FORMAT("0x0.0000000000001p-1022|2.50", "%a|%.2Lf", 4.9406564584124654e-324, 2.5L);
     FORMAT("0x1234", "%p", (void *)0x1234);
     int count = 0;
     FORMAT("hello", "hel%nlo", &count);
@@ -105,6 +117,28 @@ static void test_numbers(void)
     CHECK(strtod("3.25", &end) == 3.25 && !*end);
     CHECK(strtod("-2e3x", &end) == -2000 && !strcmp(end, "x"));
     CHECK(strtod(".5", 0) == 0.5 && atof("1.5e-1") == 0.15);
+    // Le double le plus proche de ce qui est écrit, au dernier bit près : c'est ce que le
+    // compilateur a calculé pour le nombre de droite
+    CHECK(strtod("0.1", 0) == 0.1 && strtod("1e23", 0) == 1e23 && strtod("0.000001", 0) == 1e-6);
+    CHECK(strtod("123456789.125", 0) == 123456789.125 && strtod("-0.3e-2", 0) == -0.003);
+    CHECK(strtod("9007199254740993", 0) == 9007199254740992.0);     // 2 puissance 53, plus 1
+    CHECK(strtod("1.7976931348623157e308", 0) == 1.7976931348623157e308);
+    CHECK(strtod("2.2250738585072014e-308", 0) == 2.2250738585072014e-308);
+    CHECK(strtod("2em", &end) == 2 && !strcmp(end, "em"));
+    CHECK(strtod("0x1.8p3", &end) == 12 && !*end && strtod("-0X10", 0) == -16);
+    CHECK(strtod("0x.8", 0) == 0.5 && strtod("0x1p-1074", 0) > 0 && strtod("0xz", &end) == 0
+          && !strcmp(end, "xz"));
+    CHECK(strtof("0.1", 0) == 0.1f && strtof("16777217", 0) == 16777216.0f);
+    CHECK(strtold("0.5", 0) == 0.5L && strtold("1e-3", &end) == 1e-3L && !*end);
+    errno = 0;
+    CHECK(strtod("1e999", 0) > 1.7976931348623157e308 && errno == ERANGE);
+    double odd = strtod("nan", 0);
+    CHECK(strtod("-inf", 0) < -1.7976931348623157e308 && odd != odd);
+    // volatile : le calcul doit se faire ici, et non pendant la compilation
+    volatile double three = 3.0, twelve = 12.0;
+    int exponent = 0;
+    CHECK(ldexp(three, -2) == 0.75 && ldexp(three, 4) == 48.0 && fabs(-three) == 3.0);
+    CHECK(frexp(twelve, &exponent) == 0.75 && exponent == 4);
     CHECK(abs(-3) == 3 && labs(-4) == 4 && llabs(-5) == 5);
 }
 
@@ -118,6 +152,39 @@ static int compare_ints(const void *a, const void *b)
 static int compare_texts(const void *a, const void *b)
 {
     return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+// ── setjmp et longjmp ──
+static jmp_buf way_back;
+
+// Deux appels l'un dans l'autre, puis le saut : aucun des deux ne se termine
+static void jump_back(int value)
+{
+    longjmp(way_back, value);
+}
+
+static void go_deep(void)
+{
+    char room[64];                          // un peu de pile à abandonner
+    memset(room, 1, sizeof(room));
+    jump_back(room[0] + 6);
+}
+
+static void test_jump(void)
+{
+    volatile int before = 0, after = 0;     // volatile : gardées en mémoire entre les deux
+    int value = setjmp(way_back);
+    if (value == 0) {
+        before = 1;
+        go_deep();
+    } else
+        after = 1;
+    CHECK(value == 7 && before == 1 && after == 1);
+    if (setjmp(way_back) == 0)
+        longjmp(way_back, 0);               // 0 est remplacé par 1
+    else
+        after = 2;
+    CHECK(after == 2);
 }
 
 static void test_sort(void)
@@ -157,8 +224,11 @@ static void test_strings(void)
     memset(text, 'x', sizeof(text));
     strncpy(text, "ab", 5);
     CHECK(text[0] == 'a' && text[2] == 0 && text[4] == 0 && text[5] == 'x');
-    CHECK(strchr("hello", 'l') - "hello" == 2 && strrchr("hello", 'l') - "hello" == 3);
-    CHECK(strchr("hello", 0) - "hello" == 5 && !strchr("hello", 'z'));
+    // Une variable : rien ne dit que deux "hello" écrits à deux endroits soient le même
+    // texte en mémoire (gcc n'en garde qu'un, tcc en garde deux)
+    const char *hello = "hello";
+    CHECK(strchr(hello, 'l') - hello == 2 && strrchr(hello, 'l') - hello == 3);
+    CHECK(strchr(hello, 0) - hello == 5 && !strchr(hello, 'z'));
     CHECK(!strcmp(strstr("needle in haystack", "hay"), "haystack") && !strstr("abc", "abd"));
     CHECK(strstr("abc", "") != 0);
     CHECK(strspn("123abc", "0123456789") == 3 && strcspn("abc,def", ",") == 3);
@@ -200,6 +270,106 @@ static void test_scanf(void)
     CHECK(sscanf("x", "%d", &a) == 0 && sscanf("", "%d", &a) == EOF);
     char c[3] = { 0 };
     CHECK(sscanf("xy", "%2c", c) == 1 && c[0] == 'x' && c[1] == 'y');
+}
+
+// ── math.h ──
+// Proches à `ulps` doubles près : les fonctions de musl et de glibc peuvent différer
+// d'un dernier bit
+static int near(double got, double expected)
+{
+    if (got == expected)
+        return 1;
+    double gap = fabs(got - expected), size = fabs(expected);
+    return gap <= size * 4e-16 || gap < 1e-300;
+}
+
+static void test_math(void)
+{
+    CHECK(sqrt(2) == 1.4142135623730951 && sqrt(144) == 12 && isnan(sqrt(-1)));
+    CHECK(near(sin(M_PI / 6), 0.49999999999999994) && near(cos(0), 1) && near(tan(M_PI / 4), 1));
+    CHECK(near(asin(1), M_PI / 2) && near(acos(-1), M_PI) && near(atan2(1, 1), M_PI / 4));
+    CHECK(near(atan2(-0.0, -1), -M_PI) && atan(INFINITY) == M_PI / 2);
+    CHECK(exp(0) == 1 && near(exp(1), M_E) && near(log(M_E), 1) && log(1) == 0);
+    CHECK(log(0) == -HUGE_VAL && isnan(log(-1)) && exp(1000) == HUGE_VAL && exp(-1000) == 0);
+    CHECK(log2(1024) == 10 && log10(1e-5) == -5 && near(log1p(1e-20), 1e-20) && near(expm1(1e-20), 1e-20));
+    CHECK(pow(2, 10) == 1024 && pow(2, -1) == 0.5 && pow(-8, 1.0 / 3) != pow(-8, 1.0 / 3));
+    CHECK(pow(0, 0) == 1 && pow(10, 308) == 1e308 && pow(10, 309) == HUGE_VAL && cbrt(-27) == -3);
+    CHECK(near(sinh(1), 1.1752011936438014) && near(cosh(1), 1.5430806348152437) && tanh(30) == 1);
+    CHECK(near(hypot(3, 4), 5) && fmod(10, 3) == 1 && fmod(-10, 3) == -1 && remainder(10, 3) == 1);
+    CHECK(floor(-1.5) == -2 && ceil(-1.5) == -1 && trunc(-1.5) == -1 && round(-1.5) == -2);
+    CHECK(round(2.5) == 3 && rint(2.5) == 2 && nearbyint(3.5) == 4 && lround(-2.5) == -3);
+    double whole;
+    CHECK(modf(-3.25, &whole) == -0.25 && whole == -3);
+    int e;
+    CHECK(frexp(48, &e) == 0.75 && e == 6 && ldexp(0.75, 6) == 48 && scalbn(1, -1074) > 0);
+    CHECK(fabs(-0.0) == 0 && !signbit(fabs(-0.0)) && signbit(copysign(1, -0.0)) && fmax(1, NAN) == 1);
+    CHECK(isinf(HUGE_VAL) && isinf(-INFINITY) && !isinf(1e308) && isnan(NAN) && isfinite(1.0));
+    CHECK(fpclassify(0.0) == FP_ZERO && fpclassify(1e-310) == FP_SUBNORMAL && fpclassify(1.0) == FP_NORMAL);
+    CHECK(isless(1.0, 2.0) && !isless(NAN, 2.0) && isunordered(NAN, 1.0) && ilogb(1024) == 10);
+    CHECK(near(erf(1), 0.8427007929497149) && near(tgamma(5), 24) && near(lgamma(10), 12.801827480081469));
+    CHECK(fma(2, 3, 4) == 10 && nextafter(1, 2) == 1 + 2.220446049250313e-16);
+    CHECK(sqrtf(4) == 2 && near(sinf(0.5f), 0.4794255495071411) && powf(2, 10) == 1024 && expf(0) == 1);
+    CHECK(sqrtl(4) == 2 && fabsl(-2) == 2 && floorl(1.5L) == 1 && near((double)expl(1), M_E));
+    // Les erreurs se lisent dans fenv.h
+    feclearexcept(FE_ALL_EXCEPT);
+    volatile double zero = 0;
+    CHECK(log(zero) == -HUGE_VAL && fetestexcept(FE_DIVBYZERO));
+    CHECK(fegetround() == FE_TONEAREST && fesetround(FE_UPWARD) == 0 && rint(1.1) == 2);
+    CHECK(fesetround(FE_TONEAREST) == 0 && rint(1.1) == 1);
+}
+
+// ── Les autres ajouts : locale, popen, fichiers temporaires... ──
+static void test_more(void)
+{
+    CHECK(!strcmp(setlocale(LC_ALL, "C"), "C") && !strcmp(localeconv()->decimal_point, "."));
+    CHECK(setlocale(LC_NUMERIC, "xx_NOWHERE") == 0 && strcoll("a", "b") < 0);
+    div_t d = div(-7, 2);
+    lldiv_t ld = lldiv(7, -2);
+    CHECK(d.quot == -3 && d.rem == -1 && ld.quot == -3 && ld.rem == 1);
+    char buffer[32];
+    CHECK(stpcpy(stpcpy(buffer, "ab"), "cd") == buffer + 4 && !strcmp(buffer, "abcd"));
+    CHECK(strtoimax("-42", 0, 10) == -42 && strtoumax("ff", 0, 16) == 255 && imaxabs(-3) == 3);
+    wchar_t w;
+    CHECK(mbtowc(&w, "A", 1) == 1 && w == 'A' && mblen("", 1) == 0 && wctomb(buffer, 'z') == 1);
+    struct tm t = { .tm_year = 126, .tm_mon = 11, .tm_mday = 2, .tm_hour = 9, .tm_min = 5,
+                    .tm_sec = 7, .tm_wday = 3 };
+    CHECK(!strcmp(asctime(&t), "Wed Dec  2 09:05:07 2026\n"));
+    // popen
+    FILE *f = popen("echo one; echo two", "r");
+    char line[32];
+    CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "one\n"));
+    CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "two\n") && !fgets(line, sizeof(line), f));
+    CHECK(f && pclose(f) == 0);
+    f = popen("exit 3", "r");
+    CHECK(f && WEXITSTATUS(pclose(f)) == 3);
+    f = popen("cat > /tmp/libctest.popen", "w");
+    CHECK(f && fputs("to cat\n", f) >= 0 && pclose(f) == 0);
+    f = fopen("/tmp/libctest.popen", "r");
+    CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "to cat\n"));
+    if (f)
+        fclose(f);
+    unlink("/tmp/libctest.popen");
+    // Fichiers temporaires, et fscanf
+    f = tmpfile();
+    CHECK(f && fprintf(f, "12 0x1p4 word 7-") > 0 && fseek(f, 0, SEEK_SET) == 0);
+    int a = 0, b = 0;
+    double v = 0;
+    char word[16];
+    CHECK(f && fscanf(f, "%d %lf %15s %d", &a, &v, word, &b) == 4 && a == 12 && v == 16
+          && !strcmp(word, "word") && b == 7 && fgetc(f) == '-' && fscanf(f, "%d", &a) == EOF);
+    fpos_t at;
+    CHECK(f && fgetpos(f, &at) == 0 && fseek(f, 0, SEEK_SET) == 0 && fsetpos(f, &at) == 0
+          && ftello(f) == 16);
+    if (f)
+        fclose(f);
+    char name[] = "/tmp/libctestXXXXXX";
+    int fd = mkstemp(name);
+    CHECK(fd >= 0 && strncmp(name, "/tmp/libctest", 13) == 0 && strcmp(name + 13, "XXXXXX"));
+    CHECK(fd >= 0 && close(fd) == 0 && unlink(name) == 0);
+    char folder[] = "/tmp/libctestXXXXXX";
+    CHECK(mkdtemp(folder) && rmdir(folder) == 0);
+    char *temporary = tmpnam(0);
+    CHECK(temporary && !strncmp(temporary, "/tmp/", 5) && access(temporary, F_OK) != 0);
 }
 
 // ── FILE ──
@@ -244,6 +414,19 @@ static void test_files(void)
     CHECK(f && fputs("LINE", f) >= 0 && fseek(f, 0, SEEK_SET) == 0 && fgets(line, 8, f));
     CHECK(!strcmp(line, "LINE 1\n"));
     fclose(f);
+
+    // freopen : le même FILE, sur un autre fichier
+    const char *other = "/tmp/libctest2.txt";
+    f = fopen(other, "w");
+    fputs("other\n", f);
+    fclose(f);
+    f = fopen(path, "r");
+    int fd = fileno(f);
+    CHECK(fgetc(f) == 'L');
+    f = freopen(other, "r", f);
+    CHECK(f && fileno(f) == fd && fgets(line, sizeof(line), f) && !strcmp(line, "other\n"));
+    fclose(f);
+    CHECK(remove(other) == 0);
     CHECK(remove(path) == 0 && fopen(path, "r") == 0 && errno == ENOENT);
 
     // fdopen et fileno, sur un tube
@@ -339,6 +522,11 @@ static void test_other(void)
     CHECK(setenv("A=B", "x", 1) == -1 && errno == EINVAL);
     CHECK(open("/nothing/here", O_RDONLY) == -1 && errno == ENOENT);
     CHECK(close(-1) == -1 && errno == EBADF);
+    char full[PATH_MAX];
+    CHECK(realpath("/tmp/../etc/./passwd", full) && !strcmp(full, "/etc/passwd"));
+    CHECK(chdir("/etc") == 0 && realpath("..//etc/passwd", full) && !strcmp(full, "/etc/passwd"));
+    CHECK(realpath("/", full) && !strcmp(full, "/"));
+    CHECK(realpath("/nothing/here", full) == 0 && errno == ENOENT);
     char *p = calloc(100, 4);
     int zero = 1;
     for (int i = 0; i < 400; i++)
@@ -354,6 +542,7 @@ int main(void)
 {
     test_printf();
     test_numbers();
+    test_jump();
     test_sort();
     test_strings();
     test_scanf();
@@ -361,6 +550,8 @@ int main(void)
     test_exit_flush();
     test_time();
     test_other();
+    test_math();
+    test_more();
     printf("%d checks, %d failed\n", checks, failures);
     if (failures)
         return 1;

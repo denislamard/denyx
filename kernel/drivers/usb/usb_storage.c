@@ -7,7 +7,7 @@
 //   3. on reçoit une fiche de 13 octets (CSW) : réussi ou non
 //
 // L'écriture n'est donnée qu'à kernel/block, qui la réserve aux partitions
-// OSFI-ROOT : voir block_set_write.
+// DENYX-ROOT : voir block_set_write.
 #include "drivers/usb/usb_storage.h"
 #include "arch/x86_64/timer.h"
 #include "block/block.h"

@@ -8,8 +8,12 @@
 struct usb_device;
 struct usb_network;
 
-// Reconnaît dans la configuration une interface réseau (RNDIS, CDC-ECM ou CDC-NCM).
-// Si oui, prépare les canaux de d et renvoie 1.
+// Cette configuration est-elle celle d'une carte réseau (RNDIS, CDC-ECM ou CDC-NCM) ?
+// Renvoie 0 si non. Sinon, un nombre d'autant plus grand que c'est celle à préférer,
+// pour un périphérique qui a plusieurs configurations.
+int usb_network_rank(const uint8_t *config, int length);
+// Reconnaît dans la configuration une interface réseau. Si oui, prépare les canaux de d
+// et renvoie 1.
 int usb_network_match(struct usb_device *d, const uint8_t *config, int length);
 // Après SET_CONFIGURATION et l'ouverture des canaux : l'ajoute au réseau (usb0...).
 // En cas d'échec, remplit d->problem.

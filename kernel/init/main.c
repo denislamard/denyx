@@ -22,6 +22,8 @@
 #include "drivers/serial.h"
 #include "drivers/net/igb.h"
 #include "drivers/usb/usb.h"
+#include "drivers/wifi/iwlwifi.h"
+#include "drivers/wifi/mt7902.h"
 #include "fs/devfs.h"
 #include "fs/ext2.h"
 #include "fs/procfs.h"
@@ -283,6 +285,8 @@ static void start_network(void)
     print_title("Network");
     net_init();
     igb_init();
+    iwlwifi_init();             // pas encore une carte réseau : son microcode démarre
+    mt7902_init();              // de même pour la carte MediaTek du portable
     net_wait_addresses(2000);
     net_print();
 }

@@ -9,7 +9,7 @@
 #include "loader.h"
 #include "version.h"
 
-#define KERNEL_PATH u"\\OSFI\\KERNEL.ELF"
+#define KERNEL_PATH u"\\DENYX\\KERNEL.ELF"
 #define STACK_PAGES 16                     // 64 Ko
 #define SIZE_4G     (4ull << 30)
 

@@ -61,10 +61,10 @@ La clé a deux partitions, qui ont chacune un seul rôle :
 
 ```
    partition 1 : démarrage (FAT32)        partition 2 : système (ext2)
-   nom OSFI-BOOT, contenu de build/esp/   nom OSFI-ROOT, contenu de build/rootfs/
+   nom DENYX-BOOT, contenu de build/esp/  nom DENYX-ROOT, contenu de build/rootfs/
  ┌──────────────────────────────┐       ┌──────────────────────────────┐
  │ \EFI\BOOT\BOOTX64.EFI        │       │ /bin    init, sh, ls...      │
- │ \OSFI\KERNEL.ELF             │       │ /etc    init.conf, motd      │
+ │ \DENYX\KERNEL.ELF            │       │ /etc    init.conf, motd      │
  │                              │       │ /home   les fichiers gardés  │
  └──────────────┬───────────────┘       └──────────────┬───────────────┘
    lue par le firmware, qui ne             lue et écrite par le noyau,
@@ -72,7 +72,7 @@ La clé a deux partitions, qui ont chacune un seul rôle :
 ```
 
 1. Le firmware lance le chargeur, qui lit le noyau sur la même partition.
-2. Le noyau démarre ses pilotes USB, cherche la partition nommée `OSFI-ROOT` (il
+2. Le noyau démarre ses pilotes USB, cherche la partition nommée `DENYX-ROOT` (il
    l'attend 15 secondes) et la monte sur `/`.
 3. Par-dessus, il installe ce qui n'est pas sur le disque : `/dev`, `/proc`, et
    `/tmp` et `/run`, dont les fichiers sont en mémoire.
@@ -196,6 +196,8 @@ Le clavier intégré du portable est en PS/2, celui du PC de bureau est en USB.
 - xHCI, le contrôleur USB 3 : `drivers/usb/xhci.c`.
 - Reconnaître les périphériques, derrière des hubs aussi, et les suivre quand on
   les branche ou débranche : `drivers/usb/usb.c`. La commande `usb` les affiche.
+  Un hub USB 3 est deux hubs dans un boîtier, un USB 2 et un USB 3 : les deux sont
+  gérés (la moitié USB 3 n'existe pas sous QEMU, elle ne s'essaie que sur un vrai PC).
 - Clavier HID, en mode simple (« boot protocol ») : il donne les mêmes codes que
   le PS/2, donc la disposition et la lecture de lignes servent aux deux.
 
@@ -218,7 +220,7 @@ test-keyboard`).
 ### Pilote : stockage USB (fait sous QEMU, à confirmer)
 
 - USB Mass Storage, « Bulk-Only Transport », avec des commandes SCSI. L'écriture
-  n'est permise que dans une partition nommée `OSFI-ROOT`.
+  n'est permise que dans une partition nommée `DENYX-ROOT`.
 - Les disques et leurs partitions (GPT ou MBR) sont dans `/dev` : `usb0`,
   `usb0p1`...
 
@@ -227,7 +229,7 @@ sur le PC (`make test-usb-disk`).
 
 ### Système de fichiers sur la clé : ext2 (fait sous QEMU, à confirmer)
 
-La partition système, `OSFI-ROOT`, est en ext2.
+La partition système, `DENYX-ROOT`, est en ext2.
 Les modifications restent en mémoire une demi-seconde au plus, puis partent
 ensemble sur la clé. Si le courant est coupé pendant cet envoi, denyx le voit au
 démarrage suivant et n'écrit plus, jusqu'à une réparation sous Linux avec
@@ -277,7 +279,7 @@ Les choix faits :
   chaque ouverture, création ou effacement (`fs/rights.c`). root passe partout. Monter
   un disque, éteindre et lire un disque brut lui sont réservés. `setuid` et « sticky »
   marchent comme sous Linux.
-- **Mots de passe** : le noyau ne les connaît pas. `login` et `su` les vérifient avec
+- **Mots de passe** : le noyau ne les connaît pas. `login`, `su` et `sudo` les vérifient avec
   `/etc/shadow`, puis changent d'utilisateur. C'est le format de Linux (`$5$`).
 
 La suite naturelle : la protection contre
@@ -308,7 +310,7 @@ qu'un programme fautif est arrêté sans gêner le reste (`make test-user`).
   denyx, qui relie chaque programme à son lancement, des pages partagées entre
   processus et du code qui marche à n'importe quelle adresse.
 - `less`, `edit` et `top` occupent tout l'écran. La console a pour eux un second écran
-  et le texte en inverse, et `libc/src/screen.c` n'envoie que les lignes qui changent.
+  et le texte en inverse, et `user/lib/libc/src/screen.c` n'envoie que les lignes qui changent.
   `top` lit `/proc/stat` et `/proc/processes` : le timer compte chaque battement au
   thread qu'il interrompt.
 - Six consoles virtuelles (Alt+F1 à Alt+F6). Chacune a son contenu, ses touches en
@@ -318,10 +320,16 @@ qu'un programme fautif est arrêté sans gêner le reste (`make test-user`).
 - L'écran : 930 caractères, en normal et en gras, 16 couleurs de texte et de fond. On
   écrit en mémoire, puis seules les différences sont dessinées. Les pages de l'écran
   sont en « write-combining » : le processeur regroupe les pixels avant l'envoi.
+- Les images : `img` décode le fichier avec stb_image, le réduit à la taille de l'écran
+  et donne les pixels à la console par l'appel `SYS_CONSOLE_IMAGE`. Une case de la
+  console contient alors un morceau d'image à la place d'un caractère : le défilement,
+  le second écran et les six consoles marchent sans rien savoir de plus. Le noyau garde
+  les pixels tant qu'une case les montre, et abandonne les plus anciennes images quand
+  il y en a trop (`make test-img`).
 - Le premier démarrage demande un nom et un mot de passe (`user/bin/login/setup.c`). La clé
   n'en contient aucun avant.
-- Les comptes : `login`, `su`, `passwd`, `adduser`, `id`, `chmod`, `chown` (`make
-  test-login`). Les fichiers peuvent avoir plusieurs noms (`ln`).
+- Les comptes : `login`, `su`, `sudo`, `passwd`, `adduser`, `id`, `chmod`, `chown` (`make
+  test-login`, `make test-sudo`). Les fichiers peuvent avoir plusieurs noms (`ln`).
 - À venir : les liens symboliques (`ln -s`), et `mount` depuis le shell.
 
 **Réussi quand** on tape `ls | cat` dans le shell, sur le portable démarré avec
@@ -338,8 +346,10 @@ par le téléphone, en partage de connexion USB.
   - `drivers/usb/usb_network.c` : un téléphone en partage de connexion USB. Trois
     façons d'emballer les trames : RNDIS (Android jusqu'au Pixel 5), CDC-ECM (la plus
     simple) et CDC-NCM (Pixel 6 et plus récents, plusieurs trames par transfert).
-    QEMU n'imite que RNDIS (`-device usb-net`) : ECM et NCM ne sont essayés que sur le
-    vrai téléphone.
+    La carte de QEMU (`-device usb-net`) propose RNDIS et ECM, dans deux
+    configurations : les deux sont essayés. NCM ne l'est que sur le vrai téléphone.
+    Un adaptateur USB vers Ethernet qui propose ECM ou NCM dans une de ses
+    configurations marche de la même façon : `usb.c` choisit cette configuration.
 - `net/` : la pile, en couches, comme dans un livre.
   - `device.c` : les cartes (`lo`, `eth0`, `usbnet0`), et le thread « net » qui traite
     chaque trame reçue. Un seul verrou (`net_lock`) protège toute la pile.
@@ -354,7 +364,7 @@ par le téléphone, en partage de connexion USB.
 - `/proc/network`, `/proc/arp`, `/proc/sockets` montrent l'état de la pile.
 - Les programmes : `ifconfig`, `ping`, `host` (DNS), `nc`, `wget` (HTTP et HTTPS).
   Les noms se trouvent dans `/etc/hosts`, puis par DNS.
-- HTTPS : TLS 1.2 avec BearSSL (brique `ssl/`), une bibliothèque sans `malloc`
+- HTTPS : TLS 1.2 avec BearSSL (brique `user/lib/ssl/`), une bibliothèque sans `malloc`
   faite pour les petits systèmes. Le hasard vient de `RDRAND` et de `/dev/random`,
   la date de `time()`, et les autorités racines de `/etc/ssl/certs`.
 
@@ -386,9 +396,11 @@ dessus.
 À la racine :
 
 - `kernel/` : le noyau, avec ses en-têtes internes.
-- `libc/` : la bibliothèque C, en `libc.a`. Chaque programme reçoit une copie des
+- `user/lib/libc/` : la bibliothèque C, en `libc.a`. Chaque programme reçoit une copie des
   fonctions dont il se sert (liaison statique).
-- `ssl/` : BearSSL, telle que son auteur la distribue, en `libbearssl.a`.
+- `user/lib/ssl/` : BearSSL, telle que son auteur la distribue, en `libbearssl.a`.
+- `user/lib/stb/` : stb_image, tel que son auteur le distribue. Un seul fichier, compilé
+  avec le programme qui s'en sert (`img`).
 - `user/` : les programmes.
 - `common/` : seulement ce qui traverse une frontière entre briques.
   `bootinfo.h`, les numéros des appels système (`syscall.h`) et les codes

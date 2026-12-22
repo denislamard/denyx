@@ -19,11 +19,20 @@
 #   make test-ext2      écrit des fichiers sur la partition ext2, Linux vérifie
 #   make test-shell  tape des commandes dans le shell
 #   make test-login  crée un compte au premier démarrage, puis rentre
+#   make test-sudo   lance une commande au nom de root avec sudo, au clavier
 #   make test-init   vérifie init et ses services
 #   make test-user   éprouve les processus et les appels système
 #   make test-libc   vérifie la libc : printf, strtol, qsort, FILE, le temps...
+#   make test-img    affiche des images et retrouve leurs pixels dans l'écran de QEMU
+#   make test-tcc    compile des programmes dans denyx avec tcc, et tcc lui-même
 #   make test-network   éprouve le réseau (DHCP, ping, UDP, TCP) avec la carte igb
-#   make test-usb-network  un téléphone en partage de connexion USB (RNDIS)
+#   make test-usb-network  une carte réseau USB (ECM, comme un adaptateur vers Ethernet)
+#   make test-usb-network-rndis  la même en RNDIS, comme un téléphone qui partage sa connexion
+#   make test-usb-network-hub    la même derrière un hub
+#   make test-wifi-firmware  lit le microcode de la carte Wi-Fi sur le disque
+#   make test-mt7902-firmware  de même pour les deux fichiers de la carte MediaTek
+#   make test-wifi-scan        la liste des réseaux Wi-Fi, avec de fausses annonces
+#   make sdk         prépare build/sdk/ : denyx-cc, pour compiler sur ce PC avec clang
 #   make image       fabrique build/denyx.img, l'image pour clé USB
 #   make usb DEV=/dev/sdX   écrit cette image sur une clé USB (efface la clé)
 #   make clean       efface build/
@@ -37,7 +46,7 @@
 include common.mk
 
 # Ajouter une brique = créer son dossier et l'inscrire ici
-MODULES = boot kernel libc ssl user rootfs
+MODULES = boot kernel user/lib/libc user/lib/ssl user user/tcc rootfs sdk
 
 all: $(MODULES)
 
@@ -46,11 +55,16 @@ all: $(MODULES)
 $(MODULES):
 	@$(MAKE) -C $@
 
-# rootfs assemble /bin avec les programmes que user fabrique
-rootfs: user
+# rootfs assemble /bin avec les programmes que user fabrique, et /usr avec ce que
+# user/tcc prépare pour compiler dans denyx
+rootfs: user user/tcc
 # ... et les programmes se lient à la bibliothèque de libc, et à BearSSL pour https
-user: libc ssl
-ssl: libc
+user: user/lib/libc user/lib/ssl
+user/lib/ssl: user/lib/libc
+# tcc est un programme comme les autres, et il recopie la libc pour s'en servir dans denyx
+user/tcc: user/lib/libc
+# sdk rassemble la libc et BearSSL pour compiler sur le PC, hors du projet
+sdk: user/lib/libc user/lib/ssl
 
 image: $(MODULES)
 	@$(MAKE) -C usbkey
@@ -58,9 +72,9 @@ image: $(MODULES)
 # Tout démarre sur l'image, vue comme une clé USB
 TESTS = test test-memory test-smp test-sched test-keyboard test-usb-keyboard \
         test-usb-hotplug test-no-keyboard test-files test-shell test-shell-language \
-        test-edit test-jobs test-login test-init test-user test-libc \
-        test-usb-disk test-usb-late test-no-root test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-consoles \
-        test-network test-usb-network test-crash
+        test-edit test-jobs test-login test-sudo test-init test-user test-libc test-tcc \
+        test-usb-disk test-usb-late test-no-root test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-img test-consoles \
+        test-network test-usb-network test-usb-network-rndis test-usb-network-hub test-wifi-firmware test-mt7902-firmware test-wifi-scan test-crash
 run $(TESTS): image
 	@$(MAKE) -C qemu $@
 

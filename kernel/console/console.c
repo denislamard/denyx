@@ -6,6 +6,7 @@
 // l'écran : console_draw le compare et ne dessine que les différences.
 #include "console/console.h"
 #include "console/font.h"
+#include "error_codes.h"
 #include "lib/kprintf.h"
 #include "lib/memory.h"
 #include "mm/heap.h"
@@ -14,12 +15,16 @@
 #define MAX_ROWS    200
 #define MIN_COLUMNS 160
 #define MAX_NUMBERS 8       // dans une séquence
+#define MAX_IMAGES  32
+#define IMAGE_SCREENS 4     // les images gardées ne dépassent pas, ensemble, 4 écrans
 
-enum { BOLD = 1, UNDERLINED = 2, CURSOR = 4 };
+// IMAGE : la case montre un morceau d'image. UNKNOWN : on ne sait plus ce que l'écran
+// montre là, il faudra la redessiner.
+enum { BOLD = 1, UNDERLINED = 2, CURSOR = 4, IMAGE = 8, UNKNOWN = 16 };
 
 struct cell {
-    uint16_t glyph;
-    uint8_t colors;         // le texte, plus 16 fois le fond
+    uint16_t glyph;         // IMAGE : le numéro de la case dans son image
+    uint8_t colors;         // le texte, plus 16 fois le fond ; IMAGE : le numéro de l'image
     uint8_t style;
 };
 #define NORMAL_COLORS (WHITE | BLACK << 4)
@@ -41,6 +46,28 @@ struct console {
     int remaining;                      // octets encore attendus
 };
 
+// Une image découpée en cases, comptées de gauche à droite puis de haut en bas : la
+// case n° g est à la colonne g % columns et à la ligne g / columns de l'image. Il y en
+// a moins de 65536, puisque l'image tient dans l'écran.
+struct image {
+    uint32_t *pixels;                   // 0 = ce numéro est libre
+    uint32_t width, height;             // en pixels
+    uint32_t columns;                   // en cases
+    uint64_t age;                       // la plus ancienne a le plus petit
+};
+
+static struct image images[MAX_IMAGES];
+static uint64_t images_put;             // combien ont été posées depuis le démarrage
+
+// L'image que montre une case, ou 0. Le numéro est vérifié à chaque fois : une case
+// abîmée ne doit jamais envoyer le noyau lire ou écrire hors du tableau.
+static struct image *image_of(const struct cell *cell)
+{
+    if (!(cell->style & IMAGE) || cell->colors >= MAX_IMAGES || !images[cell->colors].pixels)
+        return 0;
+    return &images[cell->colors];
+}
+
 static struct console consoles[CONSOLE_COUNT];
 static struct cell first_cells[MAX_ROWS * MAX_COLUMNS];     // avant kmalloc
 static struct cell shown[MAX_ROWS * MAX_COLUMNS];
@@ -55,6 +82,7 @@ static struct cell blank;
 
 int (*console_of_caller)(void);
 
+static int swap_red_blue;           // l'écran veut le bleu en premier
 static uint32_t palette[16];
 static const uint32_t rgb[16] = {   // 0xRRVVBB
     0x000000, 0xFF5050, 0x50D070, 0xF0D050, 0x60A8FF, 0xD080E0, 0x50C8D0, 0xE6E6E6,
@@ -62,6 +90,28 @@ static const uint32_t rgb[16] = {   // 0xRRVVBB
 };
 
 // ── Dessiner ──
+
+// La ligne de pixels n° y d'une case d'image. La dernière colonne et la dernière ligne
+// de cases ne sont pas toujours pleines : au-delà du bord de l'image, du noir.
+static volatile uint32_t *draw_image_line(volatile uint32_t *pixel, const struct cell *b,
+                                          uint32_t y)
+{
+    const struct image *i = image_of(b);
+    uint32_t width = GLYPH_W * scale, count = 0;
+    const uint32_t *from = 0;
+    if (i) {
+        uint32_t x = b->glyph % i->columns * width;
+        uint32_t line = b->glyph / i->columns * GLYPH_H * scale + y;
+        if (line < i->height && x < i->width) {
+            count = i->width - x;
+            from = i->pixels + (uint64_t)line * i->width + x;
+        }
+    }
+    int cursor = b->style & CURSOR && y / scale >= GLYPH_H - 2;
+    for (uint32_t p = 0; p < width; p++)
+        *pixel++ = cursor ? palette[WHITE] : p < count ? from[p] : palette[BLACK];
+    return pixel;
+}
 
 // Des cases qui se suivent, une ligne de pixels après l'autre : l'écran reçoit les
 // pixels dans l'ordre, ce que le processeur sait regrouper
@@ -74,6 +124,10 @@ static void draw_cells(uint32_t l, uint32_t from, uint32_t to)
         uint32_t font_line = y / scale;
         for (uint32_t c = from; c < to; c++) {
             const struct cell *b = &cells[c];
+            if (b->style & IMAGE) {
+                pixel = draw_image_line(pixel, b, y);
+                continue;
+            }
             uint32_t ink = palette[b->colors & 15], paper = palette[b->colors >> 4];
             uint8_t bits = font_bitmap(b->glyph, b->style & BOLD)[font_line];
             if ((b->style & CURSOR && font_line >= GLYPH_H - 2)
@@ -181,10 +235,11 @@ void console_init(const struct boot_info *bi)
     if (columns == 0 || rows == 0)
         return;
 
+    swap_red_blue = bi->format == PIXEL_BGRX;
     for (int i = 0; i < 16; i++) {
         uint32_t r = rgb[i] >> 16, v = rgb[i] >> 8 & 255, b = rgb[i] & 255;
         // BGRX : le bleu est le premier octet, donc le poids faible
-        palette[i] = bi->format == PIXEL_BGRX ? r << 16 | v << 8 | b : b << 16 | v << 8 | r;
+        palette[i] = swap_red_blue ? r << 16 | v << 8 | b : b << 16 | v << 8 | r;
     }
 
     font_init();
@@ -210,7 +265,11 @@ void console_init_others(void)
         struct console *k = &consoles[i];
         if (!k->cells && (k->cells = kmalloc(size)))
             clear(k->cells);
-        k->other = kmalloc(size);       // sans lui, less écrit sur le premier écran
+        // Sans lui, less écrit sur le premier écran. À effacer tout de suite, comme
+        // l'autre : kmalloc ne vide pas la mémoire, et sur un vrai PC elle contient
+        // n'importe quoi, que la recherche des images prendrait pour des cases.
+        if ((k->other = kmalloc(size)))
+            clear(k->other);
     }
 }
 
@@ -237,6 +296,12 @@ void console_size(uint32_t *c, uint32_t *l, uint32_t *e)
     *c = columns;
     *l = rows;
     *e = scale;
+}
+
+void console_cell_size(uint32_t *width, uint32_t *height)
+{
+    *width = screen ? GLYPH_W * scale : 0;
+    *height = screen ? GLYPH_H * scale : 0;
 }
 
 // ── Écrire dans la mémoire d'une console ──
@@ -301,6 +366,116 @@ static void put_char(struct console *k, uint32_t unicode)
         newline(k);
     k->cells[k->row * columns + k->col++] = new_cell(k, font_glyph(unicode));
     mark(k, k->row, k->row);
+}
+
+// ── Les images ──
+
+// Appelle `work` pour chaque case d'image de chaque console, second écran compris
+static void for_each_image_cell(void (*work)(struct cell *cell, void *argument), void *argument)
+{
+    for (int n = 0; n < 2 * CONSOLE_COUNT; n++) {
+        struct cell *cells = n % 2 ? consoles[n / 2].other : consoles[n / 2].cells;
+        for (uint32_t i = 0; cells && i < columns * rows; i++)
+            if (cells[i].style & IMAGE)
+                work(&cells[i], argument);
+    }
+}
+
+static void note_used(struct cell *cell, void *used)
+{
+    struct image *i = image_of(cell);
+    if (i)
+        ((uint8_t *)used)[i - images] = 1;
+}
+
+static void forget(struct cell *cell, void *image)
+{
+    if (image_of(cell) == image)
+        *cell = blank;
+}
+
+// Tous les pixels que la console accepte de garder
+static uint64_t most_pixels(void)
+{
+    return (uint64_t)IMAGE_SCREENS * columns * rows * GLYPH_W * GLYPH_H * scale * scale;
+}
+
+uint32_t *console_retire_image(uint64_t wanted)
+{
+    if (!screen)
+        return 0;
+    uint8_t used[MAX_IMAGES] = { 0 };
+    for_each_image_cell(note_used, used);
+
+    // Une image que plus aucune case ne montre : le texte l'a recouverte ou poussée
+    // hors de l'écran. Sinon la plus ancienne, s'il n'y a plus de numéro ou de place.
+    struct image *gone = 0, *oldest = 0;
+    uint64_t kept = wanted;
+    int free_numbers = 0;
+    for (struct image *i = images; i < images + MAX_IMAGES && !gone; i++) {
+        if (!i->pixels)
+            free_numbers++;
+        else if (!used[i - images])
+            gone = i;
+        else {
+            kept += (uint64_t)i->width * i->height;
+            if (!oldest || i->age < oldest->age)
+                oldest = i;
+        }
+    }
+    if (!gone && (!free_numbers || kept > most_pixels()))
+        gone = oldest;
+    if (!gone)
+        return 0;
+
+    for_each_image_cell(forget, gone);
+    // Son numéro resservira : l'écran ne doit pas passer pour être déjà à jour
+    for (uint32_t i = 0; i < columns * rows; i++)
+        if (image_of(&shown[i]) == gone)
+            shown[i].style = UNKNOWN;
+    touch(0, rows - 1);
+    uint32_t *pixels = gone->pixels;
+    gone->pixels = 0;
+    return pixels;
+}
+
+int console_put_image(int console, uint32_t *pixels, uint32_t width, uint32_t height)
+{
+    struct console *k = &consoles[console];
+    if (!screen || !k->cells)
+        return ERROR_NOT_CONSOLE;
+    uint32_t cell_width = GLYPH_W * scale, cell_height = GLYPH_H * scale;
+    if (!width || !height || width > columns * cell_width || height > rows * cell_height)
+        return ERROR_INVALID;
+    // Un numéro libre, et de la place. console_retire_image vient d'y veiller, mais un
+    // autre processeur a pu poser son image entre-temps : il faudra recommencer.
+    struct image *i = 0;
+    uint64_t kept = (uint64_t)width * height;
+    for (struct image *other = images; other < images + MAX_IMAGES; other++) {
+        if (other->pixels)
+            kept += (uint64_t)other->width * other->height;
+        else if (!i)
+            i = other;
+    }
+    if (!i || kept > most_pixels())
+        return ERROR_BUSY;
+
+    // Dans l'ordre de l'écran une fois pour toutes : dessiner sera une simple copie
+    for (uint64_t p = 0; swap_red_blue && p < (uint64_t)width * height; p++)
+        pixels[p] = (pixels[p] & 0xFF) << 16 | (pixels[p] & 0xFF00) | (pixels[p] >> 16 & 0xFF);
+    *i = (struct image){ pixels, width, height, (width + cell_width - 1) / cell_width,
+                         ++images_put };
+
+    uint32_t image_rows = (height + cell_height - 1) / cell_height;
+    uint32_t left = k->col < columns ? k->col : columns - 1, last = k->row;
+    for (uint32_t r = 0; r < image_rows && k->row + r < rows; r++) {
+        for (uint32_t c = 0; c < i->columns && left + c < columns; c++)
+            k->cells[(k->row + r) * columns + left + c]
+                = (struct cell){ (uint16_t)(r * i->columns + c), (uint8_t)(i - images), IMAGE };
+        last = k->row + r;
+    }
+    mark(k, k->row, last);
+    return 0;
 }
 
 // ── Les séquences ──

@@ -6,6 +6,10 @@
 mkfs.ext2 a rempli la partition avec le contenu du dossier, qui appartient à celui
 qui compile. debugfs (du paquet e2fsprogs, comme mkfs.ext2) corrige ensuite chaque
 inode, sans avoir besoin d'être root.
+
+Les droits des fichiers s'écrivent « 644 », ou « 644/755 » : 755 pour ceux qu'on peut
+lancer sur ce PC (ils ont un x, comme un programme tout juste compilé), 644 pour les
+autres.
 """
 import os
 import subprocess
@@ -29,8 +33,12 @@ def add(path, is_directory):
     for start, uid, gid, files, directories in rules:
         if path == start or path.startswith(start + "/"):
             found = uid, gid, directories if is_directory else files
+    rights = found[2]
+    if "/" in rights:                   # « 644/755 » : le second s'il a un x sur ce PC
+        plain, program = rights.split("/")
+        rights = program if os.stat(folder + path).st_mode & 0o111 else plain
     kind = 0o040000 if is_directory else 0o100000
-    for field, value in ("uid", found[0]), ("gid", found[1]), ("mode", oct(kind | int(found[2], 8))):
+    for field, value in ("uid", found[0]), ("gid", found[1]), ("mode", oct(kind | int(rights, 8))):
         commands.append(f'set_inode_field "{path or "/"}" {field} {value.replace("0o", "0") if field == "mode" else value}')
 
 

@@ -1,4 +1,4 @@
-# kernel : le noyau, posé en \OSFI\KERNEL.ELF
+# kernel : le noyau, posé en \DENYX\KERNEL.ELF
 #
 #   init/          l'entrée du noyau
 #   arch/x86_64/   ce qui dépend du processeur : GDT, interruptions, APIC, timer
@@ -38,7 +38,7 @@ LDFLAGS = -T $(LD_SCRIPT) -nostdlib -z max-page-size=4096 -z noexecstack
 SRC := $(sort $(shell find . -name '*.c' -printf '%P\n'))
 ASM := $(sort $(shell find . -name '*.asm' -printf '%P\n'))
 OBJ = $(SRC:%.c=$(BUILD)/kernel/%.o) $(ASM:%.asm=$(BUILD)/kernel/%.o)
-ELF = $(ESP)/OSFI/KERNEL.ELF
+ELF = $(ESP)/DENYX/KERNEL.ELF
 
 all: $(ELF)
 	$(NOTHING)

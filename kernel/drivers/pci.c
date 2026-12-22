@@ -126,31 +126,39 @@ uint64_t pci_registers(const struct pci_device *d, int n)
 // Au lieu d'un fil vers l'I/O APIC, un périphérique moderne interrompt un
 // processeur en écrivant à une adresse spéciale. On lui donne cette adresse et
 // la valeur à y écrire, par l'un des deux mécanismes : MSI ou MSI-X.
-int pci_set_interrupt(const struct pci_device *d, int vector, interrupt_handler handler)
+//
+// L'adresse qui interrompt le premier processeur, ou 0 si on ne peut pas la dire
+static uint32_t interrupt_address(void)
 {
     uint32_t cpu = cpus[0]->apic_id;
     if (cpu > 0xFF)                     // l'adresse n'a que 8 bits pour le dire
         return 0;
-    uint32_t address = MSI_ADDRESS | cpu << 12;
-    interrupts_set_handler(vector, handler);
+    return MSI_ADDRESS | cpu << 12;
+}
 
+static int set_msi(const struct pci_device *d, int vector, uint32_t address)
+{
     int at = find_capability(d, CAP_MSI);
-    if (at) {
-        uint32_t control = config_read(d, at);
-        int data = control & 1u << 23 ? at + 12 : at + 8;       // adresse sur 64 bits ?
-        config_write(d, at + 4, address);
-        if (data == at + 12)
-            config_write(d, at + 8, 0);
-        config_write(d, data, (config_read(d, data) & 0xFFFF0000) | (uint32_t)vector);
-        // Bits 20 à 22 à 0 : une seule interruption ; bit 16 : en service
-        config_write(d, at, (control & ~(7u << 20)) | 1u << 16);
-        return 1;
-    }
-    at = find_capability(d, CAP_MSIX);
     if (!at)
         return 0;
-    // MSI-X : l'adresse et la valeur sont dans un tableau, dans les registres du
-    // périphérique. On remplit la première ligne ; les autres restent masquées.
+    uint32_t control = config_read(d, at);
+    int data = control & 1u << 23 ? at + 12 : at + 8;       // adresse sur 64 bits ?
+    config_write(d, at + 4, address);
+    if (data == at + 12)
+        config_write(d, at + 8, 0);
+    config_write(d, data, (config_read(d, data) & 0xFFFF0000) | (uint32_t)vector);
+    // Bits 20 à 22 à 0 : une seule interruption ; bit 16 : en service
+    config_write(d, at, (control & ~(7u << 20)) | 1u << 16);
+    return 1;
+}
+
+// MSI-X : l'adresse et la valeur sont dans un tableau, dans les registres du
+// périphérique. On remplit la première ligne ; les autres restent masquées.
+static int set_msix(const struct pci_device *d, int vector, uint32_t address)
+{
+    int at = find_capability(d, CAP_MSIX);
+    if (!at)
+        return 0;
     uint32_t where = config_read(d, at + 4);
     uint64_t registers = pci_registers(d, where & 7);
     if (!registers)
@@ -164,4 +172,27 @@ int pci_set_interrupt(const struct pci_device *d, int vector, interrupt_handler 
     table[3] = 0;                                       // cette ligne : pas masquée
     config_write(d, at, (control | 1u << 31) & ~(1u << 30));
     return 1;
+}
+
+int pci_set_interrupt(const struct pci_device *d, int vector, interrupt_handler handler)
+{
+    uint32_t address = interrupt_address();
+    if (!address)
+        return 0;
+    interrupts_set_handler(vector, handler);
+    return set_msi(d, vector, address) || set_msix(d, vector, address);
+}
+
+int pci_set_interrupt_msix(const struct pci_device *d, int vector, interrupt_handler handler)
+{
+    uint32_t address = interrupt_address();
+    if (!address)
+        return 0;
+    interrupts_set_handler(vector, handler);
+    return set_msix(d, vector, address);
+}
+
+uint32_t pci_config_read(const struct pci_device *d, int reg)
+{
+    return config_read(d, reg);
 }

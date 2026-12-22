@@ -10,7 +10,7 @@ IMG   := $(BUILD)/denyx.img
 # Les deux partitions de l'image : ESP pour démarrer, ROOTFS pour le système
 ROOTFS := $(BUILD)/rootfs
 # La bibliothèque C compilée, avec ses en-têtes
-LIBC   := $(BUILD)/libc
+LIBC   := $(BUILD)/user/lib/libc
 
 # L'affichage : une ligne courte par fichier (« CC  kernel/init/main.c ») au lieu
 # de la commande entière. make V=1 montre aussi les commandes complètes.

@@ -167,7 +167,7 @@ static void copy(const char *text)
     file_close(&kernel_files, in);
 }
 
-// « mount /dev/usb1p1 /mnt » : en lecture seule, sauf pour une partition OSFI-ROOT
+// « mount /dev/usb1p1 /mnt » : en lecture seule, sauf pour une partition DENYX-ROOT
 static void mount(const char *text)
 {
     char device[64];
@@ -346,7 +346,7 @@ static const struct {
     { "help",   "shows this list",            help, 0 },
     { "echo",   "repeats the text after it",  echo, 0 },
     { "ls",     "lists a directory: ls /etc", ls, 0 },
-    { "cat",    "shows a file: cat /etc/motd", cat, 0 },
+    { "cat",    "shows a file: cat /etc/passwd", cat, 0 },
     { "write",  "adds a line to a file: write /tmp/note hello", write, 0 },
     { "cp",     "copies a file: cp /etc/motd /home/motd", copy, 0 },
     { "mkdir",  "creates a directory",        mkdir, 0 },

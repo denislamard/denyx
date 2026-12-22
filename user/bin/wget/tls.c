@@ -1,4 +1,4 @@
-// wget : https, avec BearSSL (ssl/bearssl)
+// wget : https, avec BearSSL (user/lib/ssl/bearssl)
 //
 // TLS chiffre une connexion TCP. Au début, la « poignée de main » :
 //   1. le serveur envoie son certificat : sa clé publique, signée par une autorité

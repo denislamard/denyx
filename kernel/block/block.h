@@ -4,7 +4,7 @@
 // « périphérique bloc » est un disque, ou une partition d'un disque. Chacun
 // apparaît dans /dev, où on peut le lire comme un fichier ordinaire.
 //
-// On n'écrit que dans une partition nommée OSFI-ROOT, celle que make image
+// On n'écrit que dans une partition nommée DENYX-ROOT, celle que make image
 // fabrique pour denyx. Toutes les autres, et les disques entiers, sont en lecture
 // seule, quoi que fassent les étages du dessus : `write` vaut alors 0.
 #ifndef BLOCK_H
@@ -12,7 +12,7 @@
 
 #include "fs/vfs.h"
 
-#define ROOT_LABEL "OSFI-ROOT"
+#define ROOT_LABEL "DENYX-ROOT"
 
 struct block_device {
     struct node node;               // dans /dev ; doit rester en premier
@@ -29,7 +29,7 @@ struct block_device {
     void (*release)(struct block_device *b);    // plus personne ne s'en sert
     void *data;                     // au pilote
 
-    // Comment écrire sur ce disque, pour ses partitions OSFI-ROOT
+    // Comment écrire sur ce disque, pour ses partitions DENYX-ROOT
     int (*disk_write)(struct block_device *b, uint64_t first, uint32_t count,
                       const void *buffer);
     int (*disk_flush)(struct block_device *b);
@@ -42,7 +42,7 @@ struct block_device {
 // Un disque vide, à remplir puis à donner à block_add. 0 = plus de mémoire.
 struct block_device *block_new(void);
 
-// Pour un pilote de disque : comment écrire. Seules les partitions OSFI-ROOT
+// Pour un pilote de disque : comment écrire. Seules les partitions DENYX-ROOT
 // s'en serviront. À appeler avant block_add.
 void block_set_write(struct block_device *disk,
                      int (*write)(struct block_device *, uint64_t, uint32_t, const void *),

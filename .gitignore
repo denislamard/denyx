@@ -10,6 +10,15 @@
 *.map
 *.lst
 
+# L'exemple du SDK, s'il est compilé sur place (sdk/example/)
+/sdk/example/hello
+
+# Microcode des cartes (fichiers d'Intel, pris sur le PC au moment de fabriquer l'image)
+*.ucode
+*.pnvm
+# ... et celui de la carte MediaTek, posé à la main dans firmware/mediatek/
+/firmware/
+
 # Images disque
 *.iso
 *.img

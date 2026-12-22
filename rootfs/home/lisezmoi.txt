@@ -1,4 +1,7 @@
-Chaque utilisateur a ici son dossier. Ses fichiers restent sur la clé après
-l'extinction, et Linux sait aussi les lire.
+Ce dossier est le tien : les autres utilisateurs ne peuvent pas y entrer. Tes
+fichiers restent sur la clé après l'extinction, et Linux sait aussi les lire.
+
+Ce que tu y trouves au départ vient du dossier rootfs/home du projet : au premier
+démarrage, denyx le donne au compte qui vient d'être créé.
 
 Attention : make usb réécrit toute la clé, donc les efface.

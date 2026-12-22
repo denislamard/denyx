@@ -110,7 +110,7 @@ static void test_content(void)
     expect(file_close(t, fd), ERROR_BAD_FD);
 
     // Écrire dans un fichier de l'archive le recopie : l'archive ne change pas
-    fd = file_open(t, "/etc/motd", OPEN_READ_WRITE);
+    fd = file_open(t, "/etc/init.conf", OPEN_READ_WRITE);
     int64_t size = file_seek(t, fd, 0, SEEK_FROM_END);
     uint8_t original[1000];
     file_seek(t, fd, 0, SEEK_FROM_START);

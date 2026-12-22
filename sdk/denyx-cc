@@ -1,0 +1,101 @@
+#!/bin/sh
+# sdk/denyx-cc : compiler sur ce PC un programme pour denyx
+#
+#   denyx-cc hello.c -o hello          compiler et assembler le programme
+#   denyx-cc -O2 -Wall -c a.c          fabriquer a.o seulement
+#   denyx-cc a.o b.o -o program        assembler des fichiers .o
+#
+# Ce script ne compile rien lui-même : il appelle clang, le compilateur d'Ubuntu, en
+# lui ajoutant les options qui font un programme pour denyx. Toutes les autres options
+# (-O2, -g, -Wall, -I, -D, -std=c11...) sont celles de clang, et lui sont transmises.
+# C'est ce qu'on appelle un compilateur « croisé » : il tourne sous Linux et fabrique
+# des programmes pour un autre système.
+#
+# Il fait les mêmes réglages que user/makefile, qui compile les programmes de /bin
+# avec gcc : un programme compilé ici se comporte comme eux.
+#
+# « make sdk » le copie dans build/sdk/bin/, à côté de build/sdk/sysroot/ qui contient
+# les en-têtes et la libc de denyx. Le script retrouve ce dossier à partir de son
+# propre emplacement : build/sdk/ peut être copié ou déplacé n'importe où.
+#
+#   DENYX_CLANG=clang-19 denyx-cc ...    se servir d'un autre clang
+#   denyx-cc -v ...                      voir les commandes que clang lance
+
+# $0 est le chemin de ce script. readlink -f le rend complet et suit les raccourcis
+# (un lien dans ~/bin, par exemple). Deux dirname remontent de bin/denyx-cc à sdk/.
+SDK=$(dirname "$(dirname "$(readlink -f "$0")")")
+SYSROOT=$SDK/sysroot
+CLANG=${DENYX_CLANG:-clang-18}
+
+if [ $# -eq 0 ]; then
+    echo "usage: denyx-cc [clang options] file.c... [-o output]" >&2
+    exit 1
+fi
+if [ ! -f "$SYSROOT/usr/lib/libc.a" ]; then
+    echo "denyx-cc: no libc in $SYSROOT: run 'make sdk' in the denyx folder" >&2
+    exit 1
+fi
+
+# Faut-il assembler le programme, ou s'arrêter avant ? clang s'arrête avec :
+#   -c   fabriquer un .o             -S   écrire l'assembleur
+#   -E   montrer le C après les #include et les #define
+#   -M, -MM   lister les en-têtes utilisés       -fsyntax-only   vérifier seulement
+link=yes
+for option in "$@"; do
+    case $option in
+        -c|-S|-E|-M|-MM|-fsyntax-only) link=no ;;
+    esac
+done
+
+# ── Les options pour assembler le programme (l'édition de liens) ──
+# clang ne le fait pas lui-même : il appelle ld, comme user/makefile.
+#
+# "$@" : tout ce qu'on a tapé après denyx-cc, sans rien y changer.
+# set -- ... : remplacer cette liste par une autre. Ici, on l'entoure de ce qu'il faut à
+#         ld, dans l'ordre qui compte pour lui : crt0.o d'abord (le début du programme,
+#         qui appelle main), puis les fichiers du programme, et la libc à la fin (-lc),
+#         car ld n'y prend que ce qui manque à ce qu'il a déjà lu.
+#         Pour https : denyx-cc wget.c -lbearssl -o wget.
+#
+# --sysroot : chercher les bibliothèques dans notre dossier (sysroot/usr/lib), au
+#         lieu de celles d'Ubuntu dans /usr/lib
+# -nostdlib : ne pas ajouter la libc d'Ubuntu ni son début de programme
+# -static : un programme qui contient tout son code, le seul genre que denyx connaît
+# -Wl,a,b : transmettre « a b » à ld. Ce sont les options de user/makefile :
+#     -z max-page-size=4096    des pages de 4 Ko
+#     -z separate-code         le code seul dans ses pages, qui ne sont jamais modifiables
+#     -z noexecstack           la pile ne contient pas de code
+#     --gc-sections            laisser de côté les fonctions inutilisées de la libc
+#     --build-id=none          sans numéro d'identification
+#   et deux autres, pour annuler ce que clang demande de lui-même quand il vise Linux :
+#     -z norelro, --no-eh-frame-hdr
+# Il n'y a pas de -s, contrairement à user/makefile : c'est à toi de le demander
+# (denyx-cc -s ...) pour retirer les informations de débogage du programme.
+if [ $link = yes ]; then
+    set -- --sysroot="$SYSROOT" -nostdlib -static \
+           -Wl,-z,max-page-size=4096,-z,separate-code,-z,noexecstack \
+           -Wl,--gc-sections,--build-id=none \
+           -Wl,-z,norelro,--no-eh-frame-hdr \
+           "$SYSROOT/usr/lib/crt0.o" "$@" -lc
+fi
+
+# ── Les options pour compiler (du C vers un fichier .o) ──
+# --target : le processeur et le système visés. clang croit viser Linux sur x86-64 :
+#         denyx lui a repris tels quels le format des programmes (ELF) et la façon
+#         d'appeler une fonction.
+# -U... : mais on retire les mots qui annoncent Linux à un programme. Un logiciel qui
+#         teste « #ifdef __linux__ » irait chercher ce que denyx n'a pas. À la place,
+#         -D__denyx__=1 : « #ifdef __denyx__ » reconnaît denyx. __unix__ reste défini.
+# -nostdlibinc -isystem : les en-têtes de notre libc, pas ceux d'Ubuntu. clang garde
+#         les siens (stdarg.h, stddef.h, stdbool.h, float.h), cherchés après les nôtres.
+# -ffreestanding : ne pas supposer que la bibliothèque d'Ubuntu est là
+# -fno-stack-protector, -fcf-protection=none, -fno-asynchronous-unwind-tables : sans
+#         les protections et les tables qui demandent l'aide du système
+# -fno-pie : le programme est chargé à une adresse fixe
+#
+# exec : clang prend la place de ce script, et son résultat devient le nôtre.
+exec "$CLANG" --target=x86_64-unknown-linux-gnu \
+     -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -D__denyx__=1 \
+     -nostdlibinc -isystem "$SYSROOT/usr/include" \
+     -ffreestanding -fno-stack-protector -fno-pie -fcf-protection=none \
+     -fno-asynchronous-unwind-tables "$@"

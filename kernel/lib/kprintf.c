@@ -8,6 +8,8 @@
 #include "arch/x86_64/smp.h"
 #include "console/console.h"
 #include "drivers/serial.h"
+#include "error_codes.h"
+#include "mm/heap.h"
 #include "sync/spinlock.h"
 
 // Un seul processeur affiche à la fois : chaque appel à kprintf sort d'un bloc
@@ -178,6 +180,31 @@ void kprint_show_console(int console)
     uint64_t flags = spin_lock(&lock);
     console_show(console);
     spin_unlock(&lock, flags);
+}
+
+int kprint_image(int console, uint32_t *pixels, uint32_t width, uint32_t height)
+{
+    // D'abord la place. La console dit quelles images elle abandonne, et leur mémoire
+    // est rendue ici, verrou ouvert : kfree peut être long, et il a ses propres verrous.
+    // Le verrou s'ouvre donc entre « il y a la place » et « pose-la » : si un autre
+    // processeur en profite pour poser la sienne, on recommence.
+    int error;
+    do {
+        uint64_t flags;
+        for (;;) {
+            flags = spin_lock(&lock);
+            uint32_t *old = console_retire_image((uint64_t)width * height);
+            spin_unlock(&lock, flags);
+            if (!old)
+                break;
+            kfree(old);
+        }
+        flags = spin_lock(&lock);
+        error = console_put_image(console, pixels, width, height);
+        console_draw();
+        spin_unlock(&lock, flags);
+    } while (error == ERROR_BUSY);
+    return error;
 }
 
 void kprintf(const char *format, ...)

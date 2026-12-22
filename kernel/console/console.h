@@ -53,5 +53,26 @@ void console_show(int console);             // en affiche une autre
 
 // Taille en caractères, et grossissement de la police
 void console_size(uint32_t *columns, uint32_t *rows, uint32_t *scale);
+// Taille d'une case en pixels ; 0 sans écran
+void console_cell_size(uint32_t *width, uint32_t *height);
+
+// ── Les images ──
+// Une image occupe un rectangle de cases, comme du texte : elle défile avec lui, elle
+// revient quand on repasse sur sa console, et un caractère écrit dessus en remplace une
+// case. La console garde ses pixels tant qu'une case au moins la montre.
+
+// Pose une image, son coin en haut à gauche sur la case du curseur, qui ne bouge pas.
+// Elle ne fait pas défiler l'écran : ce qui dépasserait n'est pas montré. `pixels`
+// vient de kmalloc et appartient ensuite à la console : width × height pixels de 4
+// octets, dans l'ordre rouge, vert, bleu, puis un octet libre. Une image ne peut pas
+// être plus grande que l'écran. Renvoie 0, ou une erreur : les pixels restent alors à
+// celui qui appelle. Appeler d'abord console_retire_image ; ERROR_BUSY veut dire que la
+// place a été prise entre-temps, et qu'il faut recommencer.
+int console_put_image(int console, uint32_t *pixels, uint32_t width, uint32_t height);
+// Fait de la place pour une image de `pixels` pixels. Renvoie les pixels d'une image à
+// rendre avec kfree, une fois le verrou relâché : une image qui n'est plus sur aucune
+// console, ou sinon la plus ancienne, dont les cases sont alors effacées. Renvoie 0
+// quand il y a la place : à appeler jusque-là.
+uint32_t *console_retire_image(uint64_t pixels);
 
 #endif

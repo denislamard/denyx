@@ -570,11 +570,37 @@ static int64_t sys_read_key(struct interrupt_frame *f)
 
 static int64_t sys_console_size(struct interrupt_frame *f)
 {
-    uint32_t columns, rows, scale;
-    if (!file_is_console(files(), (int)f->rdi))
+    uint32_t columns, rows, scale, cell_width, cell_height;
+    if (!file_is_console(files(), (int)f->rdi) || f->rsi > CONSOLE_SIZE_CELL)
         return ERROR_INVALID;
     console_size(&columns, &rows, &scale);
+    console_cell_size(&cell_width, &cell_height);
+    if (f->rsi == CONSOLE_SIZE_CELL)
+        return cell_width ? (int64_t)(cell_width | cell_height << 16) : ERROR_NO_DEVICE;
     return columns ? columns | rows << 16 : 80 | 25 << 16;      // pas d'écran
+}
+
+// Les pixels viennent du programme : on en prend une copie, que la console garde
+static int64_t sys_console_image(struct interrupt_frame *f)
+{
+    uint32_t columns, rows, scale, cell_width, cell_height;
+    if (!file_is_console(files(), (int)f->rdi))
+        return ERROR_NOT_CONSOLE;
+    console_size(&columns, &rows, &scale);
+    console_cell_size(&cell_width, &cell_height);
+    // Pas plus grande que l'écran : la mémoire demandée ici est donc bornée, elle aussi
+    uint64_t width = f->rdx, height = f->r10;
+    if (!width || !height || width > columns * cell_width || height > rows * cell_height)
+        return ERROR_INVALID;
+    uint32_t *pixels = kmalloc(width * height * 4);
+    if (!pixels)
+        return ERROR_NO_MEMORY;
+    int error = user_read(pixels, f->rsi, width * height * 4);
+    if (!error)
+        error = kprint_image(console_current(), pixels, (uint32_t)width, (uint32_t)height);
+    if (error)
+        kfree(pixels);
+    return error;
 }
 
 static int64_t sys_console(struct interrupt_frame *f)
@@ -821,6 +847,7 @@ static const handler handlers[] = {
     [SYS_SHUTDOWN] = sys_shutdown, [SYS_BIND] = sys_bind, [SYS_LISTEN] = sys_listen,
     [SYS_SOCKET_NAME] = sys_socket_name, [SYS_PEER_NAME] = sys_peer_name,
     [SYS_SET_OPTION] = sys_set_option, [SYS_NETWORK] = sys_network, [SYS_CLOCK] = sys_clock,
+    [SYS_CONSOLE_IMAGE] = sys_console_image,
 };
 #define HANDLER_COUNT (sizeof(handlers) / sizeof(handlers[0]))
 

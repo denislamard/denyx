@@ -9,6 +9,20 @@ OVMF_VARS = /usr/share/OVMF/OVMF_VARS_4M.fd
 # Mémoire de la machine (make test RAM=6G pour la changer)
 RAM = 256M
 
+# Sur un vrai PC, la mémoire contient n'importe quoi au démarrage. QEMU, lui, la donne
+# pleine de zéros : une valeur que le noyau oublie de préparer y vaut 0 par chance, et le
+# défaut ne se voit que sur un vrai PC. Avec DIRTY=1 (make test-shell DIRTY=1, make run
+# DIRTY=1), la mémoire de la machine part d'un fichier d'octets tirés au hasard. Il est
+# fait une seule fois, dans build/qemu : un plantage se retrouve d'une fois sur l'autre.
+# share=off : QEMU lit le fichier sans jamais le modifier.
+DIRTY =
+DIRTY_FILE = $(BUILD)/qemu/dirty-$(RAM).bin
+DIRTY_OPTION = $(if $(DIRTY),-object memory-backend-file$(comma)id=ram$(comma)size=$(RAM)$(comma)mem-path=$(DIRTY_FILE)$(comma)share=off)
+define make_dirty_file
+$(if $(DIRTY),@mkdir -p $(BUILD)/qemu; [ -f $(DIRTY_FILE) ] || \
+    { head -c $(RAM) /dev/urandom > $(DIRTY_FILE).$$$$ && mv $(DIRTY_FILE).$$$$ $(DIRTY_FILE); })
+endef
+
 # Nombre de processeurs (make run CPUS=8 pour le changer)
 CPUS = 4
 
@@ -41,14 +55,17 @@ CRASH_OPTION = $(if $(CRASH),-fw_cfg name=opt/denyx/crash$(comma)string=$(CRASH)
                $(if $(FILETEST),-fw_cfg name=opt/denyx/filetest$(comma)string=$(FILETEST)) \
                $(if $(PROGRAM),-fw_cfg name=opt/denyx/program$(comma)string=$(PROGRAM)) \
                $(if $(LOGIN),-fw_cfg name=opt/denyx/login$(comma)string=$(LOGIN)) \
-               $(if $(SCHEDTEST),-fw_cfg name=opt/denyx/schedtest$(comma)string=1)
+               $(if $(SCHEDTEST),-fw_cfg name=opt/denyx/schedtest$(comma)string=1) \
+               $(if $(WIFITEST),-fw_cfg name=opt/denyx/wifitest$(comma)string=1) \
+               $(if $(USBNET),-fw_cfg name=opt/denyx/usbnet$(comma)string=$(USBNET))
 comma = ,
 
 # La carte réseau : une Intel 82576 (pilote igb), reliée au « réseau utilisateur » de
 # QEMU. denyx y reçoit 10.0.2.15 par DHCP ; 10.0.2.2 est ce PC, 10.0.2.3 son DNS.
 NETWORK = -netdev user,id=n0 -device igb,netdev=n0
 
-QEMU = qemu-system-x86_64 -machine q35$(MACHINE) $(CPU) -m $(RAM) -smp $(CPUS) $(NETWORK) $(SCREEN) $(USB) $(CRASH_OPTION) \
+QEMU = qemu-system-x86_64 -machine q35$(MACHINE)$(if $(DIRTY),$(comma)memory-backend=ram) $(DIRTY_OPTION) \
+       $(CPU) -m $(RAM) -smp $(CPUS) $(NETWORK) $(SCREEN) $(USB) $(CRASH_OPTION) \
        -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE)
 
 # L'image, branchée comme une clé USB (contrôleur xHCI + stockage USB), pour suivre
@@ -77,6 +94,7 @@ run: DISK = -drive if=none,id=stick,format=raw,file=$(DISK_PATH) \
             -device qemu-xhci,id=boot -device usb-storage,bus=boot.0,drive=stick
 run: $(RUN_DISK)
 	$(call say,QEMU,$(DISK_PATH))
+	$(make_dirty_file)
 	$(Q)cp $(OVMF_VARS) $(BUILD)/qemu/vars.fd
 	$(Q)$(QEMU) -drive if=pflash,format=raw,file=$(BUILD)/qemu/vars.fd \
 	    $(DISK) -serial stdio
@@ -93,6 +111,7 @@ $(RUN_DISK): $(IMG)
 # si le test échoue.
 define run_test
 @mkdir -p $(BUILD)/qemu
+$(make_dirty_file)
 @run_dir=$$(mktemp -d $(BUILD)/qemu/$@.XXXXXX) || exit 1; \
 log=$$run_dir/serial.log; : > $$log; \
 cp $(OVMF_VARS) $$run_dir/vars.fd || exit 1; \
@@ -165,6 +184,30 @@ test-usb-hotplug: MESSAGE = ^plug
 test-usb-hotplug:
 	$(run_test)
 
+# Le microcode de la carte Wi-Fi. QEMU n'imite pas la carte, mais le noyau peut lire
+# le fichier sur le disque et y retrouver les morceaux. La somme de leurs octets doit
+# être celle que wifi_firmware_sum.py calcule ici, sous Linux, sur le même fichier.
+WIFI_FIRMWARE = $(ROOTFS)/lib/firmware/iwlwifi-gl-c0-fm-c0-c101.ucode
+test-wifi-firmware: WIFITEST = 1
+test-wifi-firmware: MESSAGE = wifi firmware test passed, sum $(shell python3 wifi_firmware_sum.py $(WIFI_FIRMWARE))
+test-wifi-firmware:
+	$(run_test)
+
+# La même vérification pour les deux fichiers de la carte MediaTek MT7902
+MT7902_FIRMWARE = $(ROOTFS)/lib/firmware/mediatek/WIFI_MT7902_patch_mcu_1_1_hdr.bin \
+                  $(ROOTFS)/lib/firmware/mediatek/WIFI_RAM_CODE_MT7902_1.bin
+test-mt7902-firmware: WIFITEST = 1
+test-mt7902-firmware: MESSAGE = mt7902 firmware test passed, sum $(shell python3 mt7902_firmware_sum.py $(MT7902_FIRMWARE))
+test-mt7902-firmware:
+	$(run_test)
+
+# La liste des réseaux Wi-Fi : de fausses annonces de bornes passent par le code
+# commun (net/wifi_scan.c), puis par celui de la carte MediaTek, tampon compris
+test-wifi-scan: WIFITEST = 1
+test-wifi-scan: MESSAGE = wifi scan test passed
+test-wifi-scan:
+	$(run_test)
+
 # Sans contrôleur PS/2, le noyau doit le dire et continuer
 test-no-keyboard: MACHINE = ,i8042=off
 test-no-keyboard: MESSAGE = no PS/2 controller found
@@ -186,6 +229,14 @@ test-libc: PROGRAM = /bin/libctest
 test-libc: TIMEOUT = 60
 test-libc: MESSAGE = libc test passed
 test-libc:
+	$(run_test)
+
+# Le compilateur tcc, dans denyx : un premier programme, libctest et des programmes de
+# /bin recompilés, puis tcc qui se compile lui-même, deux fois (voir tcctest.c)
+test-tcc: PROGRAM = /bin/tcctest
+test-tcc: TIMEOUT = 300
+test-tcc: MESSAGE = tcc test passed
+test-tcc:
 	$(run_test)
 
 # Les commandes du shell, données avec « sh -c » : variables, if, for, alias...
@@ -249,6 +300,26 @@ test-less: MESSAGE = \[7mbrings
 test-less:
 	$(run_test)
 
+# img : une image JPEG plus grande que l'écran, donc réduite, puis la mire colors.png.
+# Le texte du port série ne dit rien des pixels : on demande à QEMU une copie de l'écran,
+# et find_colors.py y cherche les barres de couleur de la mire, au pixel près.
+# DIRTY : la console garde des images en mémoire, et un oubli là-dessus ne s'était vu
+# que sur un vrai PC.
+test-img: DIRTY = 1
+test-img: KEYS = c d spc shift-dot u s r shift-dot s h q r e shift-dot p i c t u r e s ret \
+                 i semicolon g spc j u l i q shift-comma j p g ret + + + c l e q r ret \
+                 i semicolon g spc c o l o r s shift-comma p n g ret + + \
+                 screen:$$run_dir/screen.ppm e c h o spc o k ret
+test-img: TIMEOUT = 60
+test-img: MESSAGE = ^ok
+test-img:
+	$(run_test)
+	@run_dir=$$(ls -td $(BUILD)/qemu/$@.*/ | head -n 1); \
+	grep -a -q "julia.jpg.* 2400×1500 (" $$run_dir/serial.log \
+	    || { echo "TEST FAILED ($@: julia.jpg was not shown, see $$run_dir/serial.log)"; exit 1; }; \
+	python3 find_colors.py $$run_dir/screen.ppm > /dev/null \
+	    || { echo "TEST FAILED ($@, see $$run_dir/screen.ppm)"; exit 1; }
+
 # top, Ctrl+Z, fg, quitter : l'écran du shell doit revenir et répondre
 test-top: KEYS = t o p ret + ctrl-w + f g ret + a e c h o spc o k ret
 test-top: MESSAGE = ^ok
@@ -264,11 +335,14 @@ test-consoles:
 	$(run_test)
 
 # Le premier démarrage : « root » est refusé comme nom, puis deux mots de passe différents.
-# Une fois denis créé, il ne peut pas lire /etc/shadow. On sort, on se trompe, on rentre,
-# et le même mot de passe ouvre aussi root.
+# Une fois denis créé, « ll » montre le .shrc copié de /etc/skel : il est à lui, et
+# son shell l'a lu, puisqu'il connaît l'alias ll. Il a aussi reçu lisezmoi.txt, qui
+# était dans /home (rootfs/home dans le projet). Il ne peut pas lire /etc/shadow. On
+# sort, on se trompe, on rentre, et le même mot de passe ouvre aussi root.
 test-login: LOGIN =
 test-login: WAIT_FOR = Create your account
 test-login: KEYS = r o o t ret d e n i s ret d e n i s ret x ret d e n i s ret d e n i s ret \
+                   l l ret \
                    c d spc shift-dot e t c ret c q t spc s h q d o z ret i d ret e x i t ret + \
                    d e n i s ret x ret d e n i s ret d e n i s ret \
                    s u spc 6 c spc i d ret d e n i s ret
@@ -279,7 +353,26 @@ test-login:
 	@log=$$(ls -td $(BUILD)/qemu/$@.*/ | head -n 1)serial.log; \
 	for text in "The system already uses this name" "They are not the same" \
 	    "The account denis is ready" "cat: shadow: permission denied" "Wrong name or password" \
+	    "^-rw-r--r--  *1 denis  *denis .* \.shrc" \
+	    "^-rw-r--r--  *1 denis  *denis .* lisezmoi\.txt" \
 	    "^uid=1000(denis) gid=1000(denis) groups=1000(denis),10(admin)"; do \
+	    grep -a -q "$$text" $$log || { echo "TEST FAILED ($@: $$text, see $$log)"; exit 1; }; \
+	done
+
+# sudo au clavier. denis, créé au premier démarrage, est du groupe admin. L'entrée et la
+# sortie de sudo sont des tubes (echo x | sudo id | cat) : la question et le mot de passe
+# passent quand même par la console. Un mauvais mot de passe d'abord, puis le bon.
+test-sudo: LOGIN =
+test-sudo: WAIT_FOR = Create your account
+test-sudo: KEYS = d e n i s ret d e n i s ret d e n i s ret + + \
+                  e c h o spc x spc alt_r-6 spc s u d o spc i d spc alt_r-6 spc c q t ret + \
+                  x ret + + + d e n i s ret
+test-sudo: TIMEOUT = 60
+test-sudo: MESSAGE = ^uid=0(root) gid=0(root)
+test-sudo:
+	$(run_test)
+	@log=$$(ls -td $(BUILD)/qemu/$@.*/ | head -n 1)serial.log; \
+	for text in "\[sudo\] password for denis: " "sudo: wrong password"; do \
 	    grep -a -q "$$text" $$log || { echo "TEST FAILED ($@: $$text, see $$log)"; exit 1; }; \
 	done
 
@@ -294,8 +387,9 @@ test-init:
 test-shell: KEYS = c d spc shift-dot b i n ret l s spc alt_r-6 spc c q t spc alt_r-6 spc \
                    z c spc shift-less spc shift-dot t semicolon p shift-dot n ret \
                    c q t spc less spc shift-dot t semicolon p shift-dot n ret
-test-shell: PROGRAM_COUNT = $(words $(wildcard $(ROOT)/user/bin/*))
-test-shell: MESSAGE = ^ *$(PROGRAM_COUNT)  *$(shell echo $$((2 * $(words $(wildcard $(ROOT)/user/bin/*))))) 
+# Les programmes de /bin : ceux de user/bin, et tcc, qui a sa propre brique
+test-shell: PROGRAM_COUNT = $(words $(wildcard $(ROOT)/user/bin/*) tcc)
+test-shell: MESSAGE = ^ *$(PROGRAM_COUNT)  *$(shell echo $$((2 * $(PROGRAM_COUNT))))
 test-shell:
 	$(run_test)
 
@@ -395,20 +489,36 @@ test-network: MESSAGE = network test passed
 test-network:
 	$(run_test)
 
-# Un téléphone qui partage sa connexion par USB (RNDIS), sans autre carte, puis
-# débranché : ping doit marcher, puis le noyau le dire
-test-usb-network: NETWORK = -netdev user,id=n0
-test-usb-network: USB = -device qemu-xhci,id=usb -device usb-net,netdev=n0,bus=usb.0,id=phone
-test-usb-network: KEYS = p i n g spc 6 c spc shift-2 spc shift-1 shift-0 shift-comma shift-0 shift-comma \
+# Une carte réseau USB, sans autre carte, puis débranchée : ping doit marcher, puis le
+# noyau dire qu'elle est partie. Celle de QEMU a deux configurations : RNDIS (un téléphone
+# qui partage sa connexion) et ECM (un adaptateur USB vers Ethernet). Le noyau préfère
+# ECM ; USBNET=rndis lui fait prendre l'autre. Le troisième essai la met derrière un hub.
+USB_NETWORK_TESTS = test-usb-network test-usb-network-rndis test-usb-network-hub
+USBNET =
+USBNET_HUB =
+USBNET_PORT =
+test-usb-network: USBNET_USED = ecm
+test-usb-network-rndis: USBNET = rndis
+test-usb-network-rndis: USBNET_USED = rndis
+test-usb-network-hub: USBNET_HUB = -device usb-hub,bus=usb.0,port=2
+test-usb-network-hub: USBNET_PORT = ,port=2.3
+test-usb-network-hub: USBNET_USED = ecm
+$(USB_NETWORK_TESTS): NETWORK = -netdev user,id=n0
+$(USB_NETWORK_TESTS): USB = -device qemu-xhci,id=usb $(USBNET_HUB) \
+                            -device usb-net,netdev=n0,bus=usb.0,id=phone$(USBNET_PORT)
+$(USB_NETWORK_TESTS): KEYS = l s u s b ret \
+                         p i n g spc 6 c spc shift-2 spc shift-1 shift-0 shift-comma shift-0 shift-comma \
                          shift-2 shift-comma shift-2 ret + + + @device_del/phone
-test-usb-network: MESSAGE = usbnet0: unplugged
-test-usb-network:
+$(USB_NETWORK_TESTS): MESSAGE = usbnet0: unplugged
+$(USB_NETWORK_TESTS):
 	$(run_test)
 	@log=$$(ls -td $(BUILD)/qemu/$@.*/ | head -n 1)serial.log; \
-	grep -a -q "2 sent, 2 received" $$log || { echo "TEST FAILED ($@: ping, see $$log)"; exit 1; }
+	grep -a -q "2 sent, 2 received" $$log || { echo "TEST FAILED ($@: ping, see $$log)"; exit 1; }; \
+	grep -a -q "usbnet0 ($(USBNET_USED))" $$log \
+	    || { echo "TEST FAILED ($@: not used as $(USBNET_USED), see $$log)"; exit 1; }
 
 .PHONY: run test test-memory test-smp test-sched test-keyboard \
         test-usb-keyboard test-usb-hotplug test-no-keyboard test-files test-shell \
-        test-shell-language test-edit test-jobs test-init test-user test-libc test-usb-disk test-usb-late test-no-root \
+        test-shell-language test-edit test-jobs test-sudo test-init test-user test-libc test-tcc test-usb-disk test-usb-late test-no-root \
         test-login test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-consoles \
-        test-network test-usb-network test-crash $(CRASH_TESTS)
+        test-network $(USB_NETWORK_TESTS) test-wifi-firmware test-mt7902-firmware test-wifi-scan test-crash $(CRASH_TESTS)

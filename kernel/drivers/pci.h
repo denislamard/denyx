@@ -26,4 +26,11 @@ uint64_t pci_registers(const struct pci_device *d, int n);
 // pas en envoyer directement aux processeurs (MSI ou MSI-X).
 int pci_set_interrupt(const struct pci_device *d, int vector, interrupt_handler handler);
 
+// La même chose, mais seulement par MSI-X, pour un périphérique qui se comporte
+// autrement selon le mécanisme choisi (la carte Wi-Fi). Renvoie 0 s'il n'a pas MSI-X.
+int pci_set_interrupt_msix(const struct pci_device *d, int vector, interrupt_handler handler);
+
+// Les 32 bits de sa configuration à la position `reg` (un multiple de 4)
+uint32_t pci_config_read(const struct pci_device *d, int reg);
+
 #endif

@@ -16,12 +16,19 @@
 // données (classe 0x0A) avec les deux canaux. Pour ECM et NCM, les canaux n'existent
 // que dans la variante 1 de l'interface de données : il faut la choisir.
 //
+// Les adaptateurs USB vers Ethernet (prise RJ45) parlent d'abord une langue propre à
+// leur puce, qui demanderait un pilote par puce. Beaucoup (Realtek RTL8153 et RTL8156,
+// les ASIX récents) proposent aussi ECM ou NCM dans une autre « configuration » : c'est
+// celle-là que usb.c choisit, grâce à usb_network_rank.
+//
 // Le canal d'arrivée est toujours en écoute (xhci_listen_bulk). L'envoi se fait dans le
 // thread du contrôleur, le seul à pouvoir s'en servir : usb_run l'y fait exécuter.
 #include "drivers/usb/usb_network.h"
+#include "drivers/fw_cfg.h"
 #include "drivers/usb/xhci.h"
 #include "lib/kprintf.h"
 #include "lib/memory.h"
+#include "lib/string.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
@@ -119,60 +126,95 @@ static int protocol_of(const uint8_t *p)
     return -1;
 }
 
-int usb_network_match(struct usb_device *d, const uint8_t *config, int length)
+// Ce qu'on trouve dans une configuration
+struct found {
+    int protocol, control, data, alternate, mac_string;
+    struct usb_channel channels[2];
+};
+
+// Cherche une carte réseau dans cette configuration. Renvoie 1 si elle y est.
+static int find_network(const uint8_t *config, int length, struct found *f)
 {
-    int protocol = -1, control = -1, data = -1, alternate = -1, mac_string = 0;
     int in_data = 0;                // dans une interface de données qui nous intéresse
-    struct usb_channel channels[2] = { 0 };
+    memset(f, 0, sizeof(*f));
+    f->protocol = f->control = f->data = f->alternate = -1;
     for (int at = 0; at + 2 <= length && config[at] >= 2; at += config[at]) {
         const uint8_t *p = config + at;
         if (at + p[0] > length)
             break;
         if (p[1] == DESC_INTERFACE && p[0] >= 9) {
-            if (protocol >= 0 && channels[IN].endpoint && channels[OUT].endpoint)
+            if (f->protocol >= 0 && f->channels[IN].endpoint && f->channels[OUT].endpoint)
                 break;              // trouvé
             in_data = 0;
             int found = protocol_of(p);
-            if (protocol < 0 && found >= 0) {
-                protocol = found;
-                control = p[2];
-            } else if (protocol >= 0 && p[5] == 0x0A && (data < 0 || p[2] == data)) {
+            if (f->protocol < 0 && found >= 0) {
+                f->protocol = found;
+                f->control = p[2];
+            } else if (f->protocol >= 0 && p[5] == 0x0A && (f->data < 0 || p[2] == f->data)) {
                 // La variante qui a les deux canaux est la bonne
                 in_data = 1;
-                data = p[2];
-                alternate = p[3];
-                memset(channels, 0, sizeof(channels));
+                f->data = p[2];
+                f->alternate = p[3];
+                memset(f->channels, 0, sizeof(f->channels));
             }
-        } else if (p[1] == DESC_CDC && p[0] >= 5 && protocol >= 0 && !in_data) {
+        } else if (p[1] == DESC_CDC && p[0] >= 5 && f->protocol >= 0 && !in_data) {
             if (p[2] == CDC_UNION)
-                data = p[4];
+                f->data = p[4];
             else if (p[2] == CDC_ETHERNET && p[0] >= 13)
-                mac_string = p[3];
+                f->mac_string = p[3];
         } else if (p[1] == DESC_ENDPOINT && p[0] >= 7 && in_data && (p[3] & 3) == CHANNEL_BULK) {
             int in = p[2] >> 7, size = p[4] | p[5] << 8;
-            channels[in ? IN : OUT] = (struct usb_channel){
+            f->channels[in ? IN : OUT] = (struct usb_channel){
                 .endpoint = p[2] & 15, .in = in, .type = CHANNEL_BULK,
                 .packet_size = size & 0x7FF,
             };
         }
     }
-    if (protocol < 0 || !channels[IN].endpoint || !channels[OUT].endpoint)
+    return f->protocol >= 0 && f->channels[IN].endpoint && f->channels[OUT].endpoint;
+}
+
+// Quand un périphérique propose plusieurs façons, dans plusieurs configurations : ECM
+// d'abord, la plus simple, puis NCM, puis RNDIS. Pour essayer chacune sous QEMU, dont
+// la carte USB propose RNDIS et ECM : -fw_cfg name=opt/denyx/usbnet,string=rndis fait
+// préférer celle qu'on nomme.
+int usb_network_rank(const uint8_t *config, int length)
+{
+    static const int ranks[] = { [ECM] = 3, [NCM] = 2, [RNDIS] = 1 };
+    static int wanted = -2;         // -2 : pas encore lu ; -1 : aucune préférence
+    struct found f;
+    if (wanted == -2) {
+        char name[8];
+        wanted = -1;
+        if (fw_cfg_read("opt/denyx/usbnet", name, sizeof(name)))
+            for (int i = 0; i < 3; i++)
+                if (string_equal(name, protocol_names[i]))
+                    wanted = i;
+    }
+    if (!find_network(config, length, &f))
+        return 0;
+    return f.protocol == wanted ? 4 : ranks[f.protocol];
+}
+
+int usb_network_match(struct usb_device *d, const uint8_t *config, int length)
+{
+    struct found f;
+    if (!find_network(config, length, &f))
         return 0;
     struct usb_network *n = kmalloc(sizeof(*n));
     if (!n)
         return 0;
     memset(n, 0, sizeof(*n));
-    n->protocol = protocol;
-    n->control_interface = control;
-    n->data_interface = data;
-    n->data_alternate = alternate;
-    n->mac_string = mac_string;
+    n->protocol = f.protocol;
+    n->control_interface = f.control;
+    n->data_interface = f.data;
+    n->data_alternate = f.alternate;
+    n->mac_string = f.mac_string;
     n->controller = d->controller;
     n->device = d;
     d->network = n;
     d->kind = USB_NETWORK;
-    d->channels[IN] = channels[IN];
-    d->channels[OUT] = channels[OUT];
+    d->channels[IN] = f.channels[IN];
+    d->channels[OUT] = f.channels[OUT];
     d->channel_count = 2;
     return 1;
 }

@@ -1,0 +1,11 @@
+#!/bin/sh
+# sdk/denyx-ar : ranger des fichiers .o dans une bibliothèque (.a) pour denyx
+#
+#   denyx-ar rcs libgreet.a greet.o     créer libgreet.a, ou y remplacer greet.o
+#   denyx-ar t libgreet.a               la liste de ce qu'elle contient
+#
+# Une bibliothèque .a n'est qu'une archive de fichiers .o, avec un index des fonctions
+# (le « s » de rcs). Son format est le même sous Linux et dans denyx : le ar d'Ubuntu
+# convient tel quel. Ce script lui donne seulement un nom dans la famille denyx-*, pour
+# écrire « make CC=denyx-cc AR=denyx-ar » en portant un logiciel.
+exec ar "$@"

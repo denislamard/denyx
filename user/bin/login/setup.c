@@ -15,6 +15,9 @@
 //
 // Le mot de passe de root est écrit en dernier : si le courant est coupé avant, tout
 // recommence au démarrage suivant.
+#include <dirent.h>
+#include <limits.h>
+#include <sys/stat.h>
 #include <denyx/version.h>
 #include "login.h"
 
@@ -231,6 +234,76 @@ static void ask_password(struct screen *s, char *password, size_t size)
     }
 }
 
+// ── Les fichiers de départ ──
+// Ce que le projet pose dans rootfs/home arrive dans /home, et appartient à root. Le
+// compte du premier démarrage le reçoit : tout ce qui, dans /home, est encore à root
+// est déplacé dans son dossier, puis lui est donné. rename ne recopie rien : il change
+// seulement le dossier où le fichier est inscrit. Les comptes créés plus tard avec
+// adduser n'ont que les fichiers de /etc/skel.
+// Ces fonctions renvoient 0, ou -1 avec la raison dans errno.
+
+// Donne ce fichier, ou ce dossier et tout ce qu'il contient
+static int give(const char *path, const struct user *u)
+{
+    struct stat info;
+    if (chown(path, u->uid, u->gid) < 0 || stat(path, &info) < 0)
+        return -1;
+    if (!S_ISDIR(info.st_mode))
+        return 0;
+    DIR *d = opendir(path);
+    if (!d)
+        return -1;
+    struct dirent *e;
+    int error = 0;
+    while (!error && (e = readdir(d))) {
+        char inside[PATH_MAX];
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        if (snprintf(inside, sizeof(inside), "%s/%s", path, e->d_name) >= (int)sizeof(inside))
+            error = ENAMETOOLONG;
+        else if (give(inside, u) < 0)
+            error = errno;
+    }
+    closedir(d);
+    errno = error;
+    return error ? -1 : 0;
+}
+
+// Le nom d'une chose de /home qui est encore à root. Renvoie 0 s'il n'y en a plus.
+static int next_to_give(char name[NAME_MAX + 1])
+{
+    struct stat info;
+    char path[PATH_MAX];
+    DIR *d = opendir("/home");
+    struct dirent *e;
+    int found = 0;
+    while (d && !found && (e = readdir(d))) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        snprintf(path, sizeof(path), "/home/%s", e->d_name);
+        if (stat(path, &info) == 0 && info.st_uid == 0) {
+            snprintf(name, NAME_MAX + 1, "%s", e->d_name);
+            found = 1;
+        }
+    }
+    if (d)
+        closedir(d);
+    return found;
+}
+
+// Un à la fois : on ne déplace pas ce que contient un dossier pendant qu'on le lit
+static int give_home_files(const struct user *u)
+{
+    char name[NAME_MAX + 1], from[PATH_MAX], to[PATH_MAX];
+    while (next_to_give(name)) {
+        snprintf(from, sizeof(from), "/home/%s", name);
+        snprintf(to, sizeof(to), "%s/%s", u->home, name);
+        if (rename(from, to) < 0 || give(to, u) < 0)
+            return -1;
+    }
+    return 0;
+}
+
 // Renvoie 0, ou la raison (un numéro d'errno)
 static int create(const char *name, const char *password, struct user *u)
 {
@@ -248,7 +321,7 @@ static int create(const char *name, const char *password, struct user *u)
     int error = failed ? errno : 0;
     unlock_users();
     if (!error && (find_user(name, u) < 0 || chown(u->home, u->uid, u->gid) < 0
-                   || set_password(name, password) < 0))
+                   || give_home_files(u) < 0 || set_password(name, password) < 0))
         error = errno;
     if (error)
         return error;

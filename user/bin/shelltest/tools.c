@@ -73,6 +73,18 @@ const struct test_case tool_cases[] = {
       "00000010  c3 a9 0a                                          ...\n"
       "0000000e  65 66                                             ef\n"
       "00000011  a9 0a                                             ..\n", 0 },
+    // file : le type d'après le contenu. e contient un octet de commande : ce n'est pas du
+    // texte. /bin/su est « setuid », libc.a est une archive de .o.
+    { "echo hello > a; echo 'été' > b; touch c; mkdir d; echo '#!/bin/sh' > s; echo '\1' > e; "
+      "file a b c d s e /dev/null; file -b /bin/ls /bin/su /usr/lib/libc.a /usr/lib/crt1.o - < s; "
+      "file nope; file",
+      "a:         ASCII text\nb:         UTF-8 text\nc:         empty\nd:         directory\n"
+      "s:         POSIX shell script, ASCII text executable\ne:         data\n/dev/null: device\n"
+      "ELF 64-bit LSB executable, x86-64, statically linked, stripped\n"
+      "setuid ELF 64-bit LSB executable, x86-64, statically linked, stripped\n"
+      "current ar archive\nELF 64-bit LSB relocatable, x86-64, not stripped\n"
+      "POSIX shell script, ASCII text executable\nfile: nope: no such file or directory\n"
+      "usage: file [-b] FILE...\n       -b: without the name   -: reads the input\n", 2 },
     // Les motifs
     { "echo 'abc\nABC\nxaabc\na.c\nÉté\n\nab' > a; grep abc a; grep -i ABC a; grep -c . a; grep -n '^a' a; grep -v '[a-z]' a",
       "abc\nxaabc\nabc\nABC\nxaabc\n6\n1:abc\n4:a.c\n7:ab\nABC\n\n", 0 },
@@ -140,6 +152,30 @@ const struct test_case tool_cases[] = {
       "The password of test-1 has changed.\npassword: test-1\npasswd: root: not permitted\n"
       "adduser: x: not permitted\ntest-1 is removed. The files in /home/test-1 are still there.\n"
       "id: test-1: no such user\n0\nsu: test-1: no such file or directory\n", 1 },
+    // sudo. root n'a pas de mot de passe à donner. La commande reçoit des variables neuves,
+    // n'hérite pas du fichier n° 5, et un script passe par le shell.
+#define SUDO_USAGE "usage: sudo [-u NAME] [-S] COMMAND [ARGUMENT...]\n" \
+                   "       -u: as this user, not root   -S: the password comes from the input\n"
+    { "sudo; sudo -x id; sudo -u; sudo id -u; sudo -u denis id -un; sudo -u nobody id; "
+      "sudo -- sh -c 'echo $USER $HOME $SUDO_USER'; echo 'id -u' > s; chmod +x s; sudo ./s; "
+      "cat /proc/self/files 5< /etc/motd | grep -c .; sudo cat /proc/self/files 5< /etc/motd | grep -c .; "
+      "sudo -u denis cat /etc/shadow; sudo nope",
+      SUDO_USAGE SUDO_USAGE SUDO_USAGE "0\ndenis\nsudo: nobody: no such user\nroot /root root\n0\n5\n4\n"
+      "cat: /etc/shadow: permission denied\nsudo: nope: no such file or directory\n", 127 },
+    // denis est du groupe admin : son propre mot de passe suffit. test-2 n'en est pas. Ni
+    // $PATH ni une variable inconnue ne passent, ni un fuseau horaire douteux.
+    { "echo '1234\n1234' | passwd denis; adduser test-2; echo '1234\n1234' | passwd test-2; echo secret > a; "
+      "chmod 600 a; su denis -c 'cat a; echo 1234 | sudo -S cat a; echo 123 | sudo -S cat a; echo $?; "
+      "export EVIL=1 PATH=/tmp; /bin/echo 1234 | /bin/sudo -S env; export TZ=\"a b\"; "
+      "/bin/echo 1234 | /bin/sudo -S env | /bin/grep -c TZ'; "
+      "su test-2 -c 'echo 1234 | sudo -S cat a; echo $?'; adduser -d test-2; rm -r /home/test-2",
+      "new password: again: The password of denis has changed.\n"
+      "test-2 is ready. Now choose a password: passwd test-2\n"
+      "new password: again: The password of test-2 has changed.\n"
+      "cat: a: permission denied\nsecret\nsudo: wrong password\n1\n"
+      "PATH=/bin\nHOME=/root\nUSER=root\nSHELL=/bin/sh\nTZ=CET-1CEST\nSUDO_USER=denis\nSUDO_UID=1000\n"
+      "SUDO_GID=1000\n0\nsudo: test-2 is not in the group admin: not permitted\n1\n"
+      "test-2 is removed. The files in /home/test-2 are still there.\n", 0 },
     { "su denis -c 'kill 1; sleep 5 & cat /dev/usb0; kill $!; "
       "kill '$$' 2>&1 | grep -c \"not permitted\"'",
       "kill: 1: not possible here\ncat: /dev/usb0: permission denied\n1\n", 0 },

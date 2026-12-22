@@ -1,0 +1,9 @@
+# .shrc : lu par le shell quand il démarre avec un clavier
+#
+# C'est la place des alias et des variables. Chaque nouveau compte reçoit une copie
+# de /etc/skel/.shrc : cette copie est à toi, change-la comme tu veux (edit ~/.shrc).
+# Pour l'appliquer tout de suite, sans sortir : source ~/.shrc
+
+# ll : la liste détaillée (droits, propriétaire, taille, date), avec les fichiers
+# cachés, ceux dont le nom commence par un point (-a)
+alias ll='ls -la'

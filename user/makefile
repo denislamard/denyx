@@ -12,11 +12,12 @@ include ../common.mk
 # Les autres options sont expliquées dans kernel/makefile.
 # -nostdinc -isystem ... : les en-têtes de notre libc, pas ceux d'Ubuntu (gcc garde
 # les siens : stdarg.h, stddef.h, stdint.h, stdbool.h)
+# -isystem lib/stb : stb_image.h, pour lire les images (voir lib/stb/LISEZMOI.md)
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -ffreestanding -fno-stack-protector \
          -fno-pie -fcf-protection=none -fno-asynchronous-unwind-tables \
          -nostdinc -isystem $(shell gcc -print-file-name=include) -I$(LIBC)/include \
-         -I$(SSL)/include -MMD -MP
-SSL = $(BUILD)/ssl
+         -I$(SSL)/include -isystem lib/stb -MMD -MP
+SSL = $(BUILD)/user/lib/ssl
 
 # -z separate-code : le code seul dans ses pages, qui ne sont jamais modifiables
 # --gc-sections : laisser de côté les fonctions inutilisées de la bibliothèque

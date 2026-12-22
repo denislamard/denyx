@@ -111,7 +111,8 @@ int main(void)
     run_all(shell_cases, "/home", 0, &good, &count);
     run_all(tool_cases, "/home", 1, &good, &count);
     if (made) {
-        rmdir("/home/denis");               // resté vide
+        // Son dossier n'a que les fichiers copiés de /etc/skel
+        run_program((char *[]){ "/bin/rm", "-r", "/home/denis", 0 });
         run_program((char *[]){ "/bin/adduser", "-d", "denis", 0 });
     }
     sync();

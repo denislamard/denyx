@@ -7,6 +7,12 @@
 //   4. si c'est un clavier ou un hub, ouvrir le canal par où il nous prévient
 // Un hub a lui-même des ports, et on recommence sur chacun.
 //
+// Un hub USB 3 est en réalité deux hubs dans le même boîtier, que le contrôleur voit
+// sur deux ports : un hub USB 2 (480 Mbit/s) et un hub USB 3 (5 Gbit/s ou plus). Ce
+// qu'on branche dessus apparaît sous l'un ou sous l'autre, selon sa vitesse, jamais
+// sous les deux. Il faut donc s'occuper des deux, et le hub USB 3 parle un peu
+// autrement : voir is_super.
+//
 // Au démarrage, ce travail est fait par le thread « main ». Ensuite, chaque
 // contrôleur a son thread, qui dort jusqu'au prochain événement.
 #include "drivers/usb/usb.h"
@@ -24,6 +30,7 @@
 #define VECTOR_USB      (VECTOR_IRQ + 16)       // un numéro par contrôleur
 #define MAX_LEVEL       5               // hubs à la suite, limite de l'USB
 #define MAX_HUB_PORTS   15
+#define MAX_CONFIGURATIONS 8
 
 // Demandes, voir le chapitre 9 de la norme USB 2. Type 0x80 : le périphérique
 // répond ; 0x20 : propre à sa classe ; 1 : pour une interface ; 3 : pour un port.
@@ -34,9 +41,10 @@
 #define SET_CONFIGURATION 9
 #define HID_SET_IDLE    10
 #define HID_SET_PROTOCOL 11
+#define HUB_SET_DEPTH   12              // USB 3 : dire au hub à quel étage il est
 
 enum { DESC_DEVICE = 1, DESC_CONFIGURATION = 2, DESC_STRING = 3, DESC_INTERFACE = 4,
-       DESC_ENDPOINT = 5, DESC_HUB = 0x29, DESC_COMPANION = 0x30 };
+       DESC_ENDPOINT = 5, DESC_HUB = 0x29, DESC_SUPER_HUB = 0x2A, DESC_COMPANION = 0x30 };
 enum { CLASS_HID = 3, CLASS_STORAGE = 8, CLASS_HUB = 9 };
 
 // Les ports d'un hub
@@ -48,6 +56,13 @@ enum { CLASS_HID = 3, CLASS_STORAGE = 8, CLASS_HUB = 9 };
 #define FEATURE_RESET   4
 #define FEATURE_POWER   8
 #define FEATURE_CHANGES 16              // de 16 à 20 : ce qui a changé
+// Les ports d'un hub USB 3. L'état du lien (bits 5 à 8) dit où en est la liaison avec
+// le périphérique. Deux valeurs sont des pannes, dont on ne sort que par une remise à
+// zéro « à chaud » (warm reset), plus longue, qui refait toute la liaison.
+#define SUPER_LINK(v)   ((v) >> 5 & 15)
+#define LINK_INACTIVE   6
+#define LINK_COMPLIANCE 10
+#define FEATURE_WARM_RESET 28
 
 static struct xhci *controllers[MAX_CONTROLLERS];
 static struct mutex locks[MAX_CONTROLLERS];     // pris par qui se sert du contrôleur
@@ -56,6 +71,13 @@ static int controller_count, old_controllers;
 static void check_port(struct xhci *c, struct usb_device *hub, int port);
 
 // ── Les ports, du contrôleur ou d'un hub ──
+// Un hub USB 3 ? Ses demandes ont les mêmes noms que celles d'un hub USB 2, mais
+// certains numéros et certains bits changent.
+static int is_super(const struct usb_device *hub)
+{
+    return hub->speed >= SPEED_SUPER;
+}
+
 static struct usb_port *port_of(struct xhci *c, struct usb_device *hub, int port)
 {
     return hub ? &hub->ports[port] : &c->ports[port];
@@ -86,11 +108,19 @@ static int port_take_change(struct xhci *c, struct usb_device *hub, int port)
 {
     if (!hub)
         return xhci_port_take_change(c, port);
+    // Le numéro à effacer pour chaque bit de ce qui a changé. USB 2 : branchement,
+    // activation, veille, surintensité, remise à zéro. USB 3 : branchement,
+    // surintensité, remise à zéro, remise à zéro à chaud, état du lien, lien refusé.
+    static const uint8_t features[2][8] = {
+        { 16, 17, 18, 19, 20, 0, 0, 0 },
+        { 16, 0, 0, 19, 20, 29, 25, 26 },
+    };
     uint32_t changes = hub_port_status(hub, port) >> 16;
-    for (int i = 0; i < 5; i++)
-        if (changes >> i & 1)
-            usb_request(hub, 0x23, CLEAR_FEATURE, (uint16_t)(FEATURE_CHANGES + i),
-                        (uint16_t)port, 0);
+    for (int i = 0; i < 8; i++) {
+        int feature = features[is_super(hub)][i];
+        if (feature && changes >> i & 1)
+            usb_request(hub, 0x23, CLEAR_FEATURE, (uint16_t)feature, (uint16_t)port, 0);
+    }
     return changes & 1;
 }
 
@@ -99,18 +129,30 @@ static int port_reset(struct xhci *c, struct usb_device *hub, int port)
 {
     if (!hub)
         return xhci_port_reset(c, port);
-    uint32_t v = 0;
-    usb_request(hub, 0x23, SET_FEATURE, FEATURE_RESET, (uint16_t)port, 0);
-    for (int ms = 0; ms < 500; ms += 20) {
-        thread_sleep_ms(20);
-        v = hub_port_status(hub, port);
-        if (!(v & HUB_RESET) && v & HUB_ENABLED)
+    uint32_t v = hub_port_status(hub, port);
+    // USB 3 : d'abord la remise à zéro ordinaire, sauf si le lien est en panne. Si le
+    // port ne s'active pas, on recommence une fois, à chaud.
+    int super = is_super(hub);
+    int warm = super && (SUPER_LINK(v) == LINK_INACTIVE || SUPER_LINK(v) == LINK_COMPLIANCE);
+    for (int attempt = 0; attempt < (super ? 2 : 1); attempt++, warm = 1) {
+        usb_request(hub, 0x23, SET_FEATURE, warm ? FEATURE_WARM_RESET : FEATURE_RESET,
+                    (uint16_t)port, 0);
+        for (int ms = 0; ms < (warm ? 1000 : 500); ms += 20) {
+            thread_sleep_ms(20);
+            v = hub_port_status(hub, port);
+            if (!(v & HUB_RESET) && v & HUB_ENABLED)
+                break;
+        }
+        thread_sleep_ms(10);
+        port_take_change(c, hub, port);
+        if (v & HUB_ENABLED || !(v & HUB_CONNECTED) || warm)
             break;
     }
-    thread_sleep_ms(10);
-    port_take_change(c, hub, port);
     if (!(v & HUB_ENABLED))
         return 0;
+    // Sur un hub USB 3, les bits de vitesse ont un autre sens : tout y est en USB 3
+    if (super)
+        return SPEED_SUPER;
     return v & HUB_LOW_SPEED ? SPEED_LOW : v & HUB_HIGH_SPEED ? SPEED_HIGH : SPEED_FULL;
 }
 
@@ -216,6 +258,7 @@ static int choose_interface(struct usb_device *d, const uint8_t *config, int len
         return interface;
     d->kind = USB_OTHER;
     d->channel_count = 0;
+    memset(d->channels, 0, sizeof(d->channels));
     return -1;
 }
 
@@ -259,14 +302,31 @@ static void start_network(struct usb_device *d)
         usb_network_start(d);
 }
 
+// Le nombre de ports où quelque chose est branché
+static int connected_ports(struct usb_device *hub)
+{
+    int n = 0;
+    for (int p = 1; p <= hub->port_count; p++)
+        n += (hub_port_status(hub, p) & HUB_CONNECTED) != 0;
+    return n;
+}
+
 static void start_hub(struct usb_device *d)
 {
-    if (usb_request(d, 0xA0, GET_DESCRIPTOR, DESC_HUB << 8, 0, 9) < 7) {
+    int super = is_super(d);
+    // Un hub USB 3 doit savoir combien de hubs le séparent du contrôleur, pour lire
+    // dans les paquets le numéro de port qui le concerne. Certains s'en passent.
+    if (super)
+        usb_request(d, 0x20, HUB_SET_DEPTH, (uint16_t)d->level, 0, 0);
+    // Sa description n'a pas le même numéro ni la même taille en USB 3, mais le
+    // début est pareil : le nombre de ports, puis le temps qu'ils mettent à s'allumer
+    if (usb_request(d, 0xA0, GET_DESCRIPTOR, (super ? DESC_SUPER_HUB : DESC_HUB) << 8, 0,
+                    super ? 12 : 9) < 7) {
         device_problem(d, "does not describe its ports", d->transfer_code);
         return;
     }
     int count = d->data[2], power_ms = d->data[5] * 2;
-    d->think_time = d->data[3] >> 5 & 3;
+    d->think_time = super ? 0 : d->data[3] >> 5 & 3;
     d->port_count = count > MAX_HUB_PORTS ? MAX_HUB_PORTS : count;
     size_t size = (size_t)(d->port_count + 1) * sizeof(*d->ports);
     d->ports = kmalloc(size);
@@ -283,6 +343,17 @@ static void start_hub(struct usb_device *d)
     for (int p = 1; p <= d->port_count; p++)
         usb_request(d, 0x23, SET_FEATURE, FEATURE_POWER, (uint16_t)p, 0);
     thread_sleep_ms((uint32_t)power_ms + 150);
+    // En USB 3, la liaison avec chaque périphérique met un moment à s'établir : on
+    // attend que plus rien ne bouge depuis 200 ms, pendant 1 s au plus. Ce qui
+    // arrive plus tard est vu quand même, comme un branchement.
+    if (super)
+        for (int ms = 0, quiet = 0, before = 0; ms < 1000 && quiet < 200; ms += 50, quiet += 50) {
+            thread_sleep_ms(50);
+            int now = connected_ports(d);
+            if (now != before)
+                quiet = 0;
+            before = now;
+        }
     xhci_listen(d);
     for (int p = 1; p <= d->port_count; p++)
         check_port(d->controller, d, p);
@@ -320,6 +391,16 @@ static int add_failed(struct usb_port *place, const char *problem, int code)
     place->problem = problem;
     place->code = code;
     return 0;
+}
+
+// Lit la configuration numéro n dans d->data. Renvoie sa taille, ou -1.
+static int read_configuration(struct usb_device *d, int n)
+{
+    if (get_descriptor(d, DESC_CONFIGURATION, n, 0, 9) != 9)
+        return -1;
+    int total = d->data[2] | d->data[3] << 8;
+    return get_descriptor(d, DESC_CONFIGURATION, n, 0,
+                          total > USB_DATA_SIZE ? USB_DATA_SIZE : total);
 }
 
 // Un essai pour reconnaître ce qui est sur ce port
@@ -373,19 +454,33 @@ static int add_device(struct xhci *c, struct usb_device *hub, int port)
     d->class = d->data[4];
     d->vendor = (uint16_t)(d->data[8] | d->data[9] << 8);
     d->product = (uint16_t)(d->data[10] | d->data[11] << 8);
+    int configurations = d->data[17];
     read_name(d, d->data[15]);
 
-    // La configuration : d'abord sa taille, puis le tout
-    if (get_descriptor(d, DESC_CONFIGURATION, 0, 0, 9) != 9)
+    // Une configuration est une façon de se servir du périphérique. Presque tous
+    // n'en ont qu'une. Les adaptateurs réseau en ont souvent plusieurs : la première
+    // demande un pilote écrit pour leur puce, une autre suit une norme que
+    // usb_network.c connaît. On les lit toutes, et on garde celle qu'il préfère.
+    int chosen = 0, best = 0, loaded = 0, length = -1;
+    for (int n = 0; n < configurations && n < MAX_CONFIGURATIONS; n++) {
+        length = read_configuration(d, n);
+        loaded = n;
+        if (length < 0)
+            break;
+        int rank = usb_network_rank(d->data, length);
+        if (rank > best) {
+            best = rank;
+            chosen = n;
+        }
+    }
+    if (loaded != chosen || length < 0)
+        length = read_configuration(d, chosen);
+    if (length < 0)
         return device_problem(d, "does not describe its configuration", d->transfer_code);
-    int total = d->data[2] | d->data[3] << 8, number = d->data[5];
-    int length = get_descriptor(d, DESC_CONFIGURATION, 0, 0,
-                                total > USB_DATA_SIZE ? USB_DATA_SIZE : total);
+    int number = d->data[5];
     // Une carte réseau a deux interfaces, voir usb_network.c
     int interface = usb_network_match(d, d->data, length) ? 0 : choose_interface(d, d->data, length);
-    // Un hub USB 3 est deux hubs. On ne se sert que de sa moitié USB 2 : les
-    // claviers y sont, et une clé USB 3 s'y rabat.
-    if (interface < 0 || (d->kind == USB_HUB && speed >= SPEED_SUPER))
+    if (interface < 0)
         return 1;
     if (usb_request(d, 0x00, SET_CONFIGURATION, (uint16_t)number, 0, 0) < 0)
         return device_problem(d, "refuses its configuration", d->transfer_code);

@@ -161,6 +161,84 @@ static void test_consoles(void)
     CHECK(show_console(6) == 0 && show_console(1) == 0);
 }
 
+// ── Les images dans la console ──
+#define SMALL 64                            // le côté des petites images, en pixels
+static void test_many(void (*f)(void), int count);      // plus bas
+
+// Cent petites images, posées un peu partout, bords de l'écran compris
+static void put_small_images(void)
+{
+    static uint32_t pixels[SMALL * SMALL];
+    int columns, rows;
+    CHECK(console_size(1, &columns, &rows) == 0);
+    for (int i = 0; i < 100; i++) {
+        for (int p = 0; p < SMALL * SMALL; p++)
+            pixels[p] = (uint32_t)(getpid() * 0x010203 + i * 0x040506 + p);
+        printf("\033[%d;%dH", 1 + (getpid() + i * 7) % rows, 1 + (getpid() + i * 13) % columns);
+        CHECK(console_image(1, pixels, 1 + i * 3 % SMALL, 1 + i * 5 % SMALL) == 0);
+    }
+}
+
+// Le noyau garde une copie de chaque image : on lui en donne bien plus qu'il n'en
+// garde, à plusieurs à la fois, et rien de faux ne doit l'atteindre. Tout se passe
+// sur le second écran de la console, pour rendre le premier comme il était.
+static void test_images(void)
+{
+    static uint32_t pixels[SMALL * SMALL];
+    int columns, rows, width, height;
+    CHECK(console_size(1, &columns, &rows) == 0);
+    if (console_cell_size(1, &width, &height) < 0) {    // pas d'écran : rien à dessiner
+        CHECK(FAILS_WITH(console_image(1, pixels, 1, 1), EINVAL));
+        return;
+    }
+    long screen_width = (long)columns * width, screen_height = (long)rows * height;
+    printf("\033[?1049h");
+
+    // Des tailles impossibles, dont deux dont le produit ne tient pas sur 64 bits
+    long sizes[][2] = { { 0, 1 }, { 1, 0 }, { -1, 1 }, { 1, -1 }, { screen_width + 1, 1 },
+                        { 1, screen_height + 1 }, { 1L << 32 | 1, 1 }, { 1, 1L << 32 | 1 },
+                        { 1L << 62, 1L << 62 }, { 1L << 32, 1L << 32 } };
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
+        CHECK(syscall6(SYS_CONSOLE_IMAGE, 1, (long)pixels, sizes[i][0], sizes[i][1], 0, 0)
+              == ERROR_INVALID);
+    // Ailleurs que sur la console
+    int null = open("/dev/null", O_RDWR), other = open("/dev/console6", O_RDWR);
+    CHECK(null >= 0 && other >= 0);
+    int not_console[] = { null, other, -1, 99 };
+    for (unsigned i = 0; i < sizeof(not_console) / sizeof(not_console[0]); i++)
+        CHECK(FAILS_WITH(console_image(not_console[i], pixels, 1, 1), ENOTTY));
+    CHECK(syscall(SYS_CONSOLE_SIZE, 1, 2, 0) == ERROR_INVALID
+          && syscall(SYS_CONSOLE_SIZE, null, CONSOLE_SIZE_CELL, 0) == ERROR_INVALID);
+    close(null);
+    close(other);
+    // Des pixels là où il n'y a pas de mémoire, ou qui dépassent de la nôtre
+    char *end = sbrk(0);
+    long bad[] = { 0, 1, (long)end - 3, (long)KERNEL_ADDRESS, -1, (long)0x8000000000000000ul,
+                   0x00007FFFFFFFF000, (long)0xFFFF800000000000ul };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(FAILS_WITH(console_image(1, (void *)bad[i], SMALL, SMALL), EFAULT));
+    CHECK(FAILS_WITH(console_image(1, end - PAGE, (int)screen_width, (int)screen_height), EFAULT));
+
+    // La plus grande possible, plusieurs fois, puis beaucoup de petites à plusieurs :
+    // les anciennes doivent céder la place
+    uint32_t *whole = malloc((size_t)(screen_width * screen_height) * sizeof(*whole));
+    CHECK(whole != 0);
+    for (int i = 0; i < 6; i++) {
+        memset(whole, 40 * i, (size_t)(screen_width * screen_height) * sizeof(*whole));
+        printf("\033[%d;%dH", 1 + i, 1 + 2 * i);
+        CHECK(console_image(1, whole, (int)screen_width, (int)screen_height) == 0);
+    }
+    free(whole);
+    test_many(put_small_images, 8);
+
+    // Pour finir comme on a commencé, à une image d'un pixel près : effacer le second
+    // écran, où plus rien ne montre alors les autres, que la suivante fait donc rendre
+    printf("\033[?1049l\033[?1049h");
+    CHECK(console_image(1, pixels, 1, 1) == 0);
+    printf("\033[?1049l");
+    fflush(stdout);
+}
+
 // Suspendre, reprendre, et viser tout un groupe
 static void test_groups(void)
 {
@@ -376,7 +454,8 @@ static void fuzz(void)                      // des demandes au hasard
                                        SYS_RENAME, SYS_SET_TIME, SYS_DISK_INFO, SYS_CONSOLE_SIZE,
                                        SYS_SIGNAL_RETURN, SYS_SIGNAL_BLOCK, SYS_ALARM,
                                        21, 86, 90, 92, 95, 102, 105, 106, 115, 116,
-                                       41, 42, 43, 44, 45, 48, 49, 50, 51, 52, 54, SYS_NETWORK, SYS_CLOCK };
+                                       41, 42, 43, 44, 45, 48, 49, 50, 51, 52, 54, SYS_NETWORK, SYS_CLOCK,
+                                       SYS_CONSOLE_IMAGE };
         int number = numbers[(uint64_t)a[3] % (sizeof(numbers) / sizeof(numbers[0]))];
         syscall6(number, a[0], a[1], a[2], a[3] % 64, a[1] % 8, 0);
     }
@@ -1232,6 +1311,7 @@ int main(int argc, char **argv)
         test_groups();           step_done("groups, stop and continue");
         test_handlers();         step_done("signal handlers, alarm");
         test_consoles();         step_done("consoles");
+        test_images();           step_done("images in the console");
         test_malloc();           step_done("malloc");
         test_mmap();             step_done("mmap, copy on write");
         test_rights();           step_done("users and rights");

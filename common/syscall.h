@@ -44,7 +44,9 @@ enum {
     SYS_FOREGROUND,                 // groupe qui a le clavier ; 0 = le demander
     SYS_READ_KEY,                   // une touche, sans attendre Entrée (KEY_...) ;
                                     //     READ_KEY_..., millisecondes (0 = sans fin)
-    SYS_CONSOLE_SIZE,               // d'un fichier ouvert : colonnes + 65536 × lignes
+    SYS_CONSOLE_SIZE,               // d'un fichier ouvert : colonnes + 65536 × lignes ; ou,
+                                    //     avec CONSOLE_SIZE_CELL, les pixels d'une case :
+                                    //     largeur + 65536 × hauteur
     SYS_SET_TIME,                   // chemin, secondes depuis 1970 ; 0 = maintenant
     SYS_DISK_INFO,                  // chemin, struct disk_info
     SYS_CONSOLE,                    // CONSOLE_USE ou CONSOLE_SHOW, numéro de 1 à 6
@@ -57,6 +59,8 @@ enum {
     SYS_ALARM,                      // SIGNAL_ALARM dans tant de ms ; 0 = annuler
     SYS_NETWORK,                    // NETWORK_..., numéro ou struct interface_info
     SYS_CLOCK,                      // microsecondes depuis le démarrage, pour mesurer
+    SYS_CONSOLE_IMAGE,              // une image à la place du curseur : fichier ouvert,
+                                    //     pixels, largeur, hauteur ; voir plus bas
 };
 
 // ── Les fichiers ──
@@ -172,6 +176,17 @@ enum {
     CONSOLE_SHOW = 1,               // l'afficher, comme Alt+F1 à Alt+F6
     CONSOLE_HANG_UP = 2,            // y arrêter tous les programmes, sauf ceux de root
 };
+
+// SYS_CONSOLE_SIZE, 2e argument : ce qu'on veut mesurer
+enum { CONSOLE_SIZE_TEXT = 0, CONSOLE_SIZE_CELL = 1 };
+
+// SYS_CONSOLE_IMAGE dessine une image dans le texte. Son coin en haut à gauche va sur
+// la case du curseur, qui ne bouge pas ; elle occupe ensuite ses cases comme le ferait
+// du texte, et défile avec lui. Les pixels font 4 octets chacun, dans l'ordre rouge,
+// vert, bleu, puis un octet libre, ligne après ligne en partant du haut. L'image ne
+// fait pas défiler l'écran et ne peut pas être plus grande que lui : au programme de
+// faire la place avant (des lignes vides) et de la réduire. Le noyau garde une copie
+// des pixels ; quand il y a trop d'images, les plus anciennes s'effacent.
 
 // ── L'alimentation ──
 // De grands nombres, pour qu'un appel raté n'éteigne pas le PC par hasard

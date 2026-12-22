@@ -6,6 +6,7 @@
 #define KPRINTF_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 // Formats : %s %c %d %u %x %p %%, avec l pour 64 bits (%ld %lu %lx), une
 // largeur (%8u), des zéros devant (%016lx) ou un alignement à gauche (%-10s).
@@ -23,6 +24,10 @@ void kprint_bytes(int console, const char *bytes, size_t count, int draw);
 
 // Affiche une autre console. Utilisable dans une interruption.
 void kprint_show_console(int console);
+
+// Pose une image à la place du curseur de cette console : voir console_put_image.
+// Si elle est acceptée (0), ses pixels, venus de kmalloc, ne sont plus à nous.
+int kprint_image(int console, uint32_t *pixels, uint32_t width, uint32_t height);
 
 // Erreur dont on ne peut pas se remettre : message en rouge, puis arrêt
 __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *format, ...);

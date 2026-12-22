@@ -2,8 +2,9 @@
 //   -l   droits, nombre de noms, propriétaire, groupe, taille et date de modification
 //   -a   aussi ceux qui commencent par un point
 //   -d   le dossier lui-même, pas ce qu'il contient
-// Les dossiers sont en bleu, sauf vers un tube ou un fichier : un autre programme y
-// trouverait les codes de la couleur.
+// Les dossiers sont en bleu et les programmes en vert, comme sous Linux. Un programme
+// est un fichier qu'on a le droit de lancer : il a au moins un « x » dans ses droits.
+// Pas de couleur vers un tube ou un fichier : un autre programme y trouverait ses codes.
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -18,6 +19,8 @@
 #include <denyx/users.h>
 
 #define DIRECTORY_COLOR "\033[1;34m"     // gras, bleu
+#define PROGRAM_COLOR   "\033[1;32m"     // gras, vert
+#define NO_COLOR        "\033[0m"
 
 static int show_hidden, show_details, only_itself, use_colors;
 
@@ -25,7 +28,13 @@ static void show_directory(const char *name)
 {
     size_t n = strlen(name);
     printf("%s%s%s%s\n", use_colors ? DIRECTORY_COLOR : "", name,
-           use_colors ? "\033[0m" : "", n && name[n - 1] == '/' ? "" : "/");
+           use_colors ? NO_COLOR : "", n && name[n - 1] == '/' ? "" : "/");
+}
+
+// 0111 : le x du propriétaire, celui du groupe et celui des autres
+static int is_program(mode_t mode)
+{
+    return use_colors && S_ISREG(mode) && (mode & 0111);
 }
 
 static char type_letter(mode_t mode)
@@ -53,9 +62,13 @@ static void show(const char *name, const struct stat *info)
         printf("%-8s %10ld  %16s  ", group_name(info->st_gid), info->st_size, date);
         if (S_ISDIR(info->st_mode))
             show_directory(name);
+        else if (is_program(info->st_mode))
+            printf(PROGRAM_COLOR "%s" NO_COLOR "\n", name);
         else
             printf("%s\n", name);
-    } else if (S_ISREG(info->st_mode))
+    } else if (is_program(info->st_mode))   // les espaces après le nom restent invisibles
+        printf("  " PROGRAM_COLOR "%-28s" NO_COLOR " %10ld\n", name, info->st_size);
+    else if (S_ISREG(info->st_mode))
         printf("  %-28s %10ld\n", name, info->st_size);
     else if (S_ISDIR(info->st_mode)) {
         printf("  ");
