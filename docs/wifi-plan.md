@@ -28,11 +28,10 @@ la box (les quatre messages EAPOL) est le travail du système.
 | | Étape | État |
 |---|---|---|
 | 1 | Trouver la carte et démarrer son firmware | Intel : écrit, à essayer sur le PC de bureau. MediaTek : **marche** sur le portable (22 décembre 2026) |
-| 2 | Chercher les réseaux (scan) et les afficher | La liste commune est écrite et testée. MediaTek : écrit, à essayer sur le portable. Intel : à faire |
-| 3 | Se connecter à la box : association et WPA2 | à faire |
+| 2 | Chercher les réseaux (scan) et les afficher | La liste commune est écrite et testée. MediaTek : **marche** sur le portable (23 décembre 2026, 8 réseaux trouvés). Intel : à faire |
+| 3 | Se connecter à la box, en deux parties (voir plus bas) | le calcul WPA2, `wifi scan` et l'association (`wifi connect`) sont écrits et testés sous QEMU ; `wifi scan` et `wifi connect` sont à essayer sur le portable ; l'échange des clés reste à brancher |
 | 4 | La carte devient `wlan0` dans la pile réseau, DHCP | à faire |
-| 5 | La commande `wifi` (`wifi scan`, `wifi connect`, `wifi status`) | à faire |
-| 6 | Le service `wifid` et `/etc/wifi.conf` : reconnexion au démarrage | à faire |
+| 5 | Connexion automatique au démarrage si `/etc/wifi.conf` existe | à faire |
 
 ## Étape 1 sur l'Intel BE200 : trouver la carte et démarrer son firmware
 
@@ -373,6 +372,36 @@ Dans la ligne `INCIDENT`, « qui es-tu ? » est la commande 10, les température
 `make test-wifi-scan` suit ce chemin sur de faux registres (de la mémoire). Cela
 vérifie que le code ne se perd pas, pas que la carte répond ainsi.
 
+### Le troisième essai : la recherche marche
+
+Le 23 décembre 2026, sur le portable : `SCAN DONE, 8 networks found`. La box de la
+maison est en tête, sur ses deux bandes (canal 1 à 2,4 GHz, canal 52 à 5 GHz, WPA2),
+puis les réseaux des voisins. La recherche a pris 1,9 seconde.
+
+L'incident est toujours là, et la surveillance l'a daté : 113 ms après le démarrage
+du firmware, pendant que le pilote attendait la réponse à `EFUSE_BUFFER_MODE`
+(`MCU 00000004`, les deux bits coupés). La réparation a marché du premier coup : le
+firmware a répondu « remis à zéro » 12 ms après notre « arrêté », écrit en
+`0x54000108`. La commande perdue a été renvoyée et tout le reste a suivi.
+
+Ce que cet essai apprend sur la cause :
+
+- ce n'est pas le temps mort : cette fois les commandes s'enchaînaient ;
+- aux deux premiers essais, les anneaux étaient déjà coupés avant même l'envoi de
+  `EFUSE_BUFFER_MODE`. L'incident semble donc venir à heure fixe, un dixième de
+  seconde après le démarrage, quoi qu'on envoie ;
+- Linux a peut-être le même incident sans le voir. Son pilote lit ce bit de
+  `MCU_CMD` et n'en fait rien ; à ce moment-là il n'envoie rien pendant un bon
+  moment, et le firmware finit peut-être sa réparation seul. Ce n'est pas vérifié.
+
+Deux choses à regarder plus tard, sans urgence : le message `type 7 id 11` que le
+firmware envoie de lui-même (sans doute `BSS_ABSENCE`, sans conséquence), et
+`1 antennas` : le firmware annonce une seule antenne, à comparer avec ce que dit
+`iw phy` sous Debian.
+
+Depuis, les lignes `INCIDENT` sont plus courtes (la photo coupait le bord droit) et
+les deux dernières lignes du journal du firmware s'affichent avec elles.
+
 ### Ce qui est vérifié, et ce qui ne l'est pas
 
 La liste des réseaux et le déballage d'une trame sont testés sous QEMU. Les commandes
@@ -399,3 +428,137 @@ Si quelque chose ne va pas, la dernière ligne est `wifi: SCAN FAILED while ...`
 dit pendant quelle commande. Des lignes `unexpected message` peuvent apparaître :
 ce sont des messages que le firmware envoie de lui-même et que le pilote ne connaît
 pas encore. Elles sont utiles sur la photo.
+
+## Étape 3 : se connecter à la box
+
+### Qui fait quoi
+
+Denis l'a fixé le 23 décembre 2026 : le pilote se charge dans le noyau (ring 0), la
+connexion se fait depuis un programme (ring 3), par une commande, une fois qu'on
+est entré dans son compte. Et si les paramètres de connexion sont déjà là, la
+connexion se fait toute seule.
+
+| | Où | Ce qu'il fait |
+|---|---|---|
+| Le pilote | noyau | démarrer la carte, chercher les réseaux quand on le demande, s'associer à une box, émettre et recevoir des trames, recevoir les clés de chiffrement |
+| `wifi` | programme | `wifi` (l'état), `wifi scan`, `wifi connect NUMÉRO` ou `NOM`, `wifi disconnect` ; c'est lui qui fait l'échange WPA2 |
+| `/etc/wifi.conf` | fichier | le réseau choisi et sa clé, pour se reconnecter au démarrage |
+
+Pourquoi l'échange WPA2 dans un programme : c'est du calcul et un petit protocole,
+rien qui demande les droits du noyau. Une erreur là ne plante qu'un programme. Linux
+fait pareil (`wpa_supplicant`). Et le programme a déjà BearSSL pour SHA-1 et AES.
+
+Choix proposés, à confirmer par Denis :
+
+- `/etc/wifi.conf` garde la clé de 256 bits calculée à partir du mot de passe, pas
+  le mot de passe lui-même. Elle ne sert que pour ce réseau, et la calculer prend
+  du temps (8192 SHA-1), autant ne le faire qu'une fois. Le fichier n'est lisible
+  que par root ;
+- le mot de passe se tape dans denyx. Il ne passe ni par le dépôt ni par une image
+  de clé. **Décidé par Denis (23 décembre 2026) : il s'affiche pendant la saisie**,
+  pour voir ce qu'on tape ;
+- **décidé par Denis aussi** : `wifi scan` met un numéro devant chaque réseau, et
+  `wifi connect NUMÉRO` s'en sert. Le numéro vaut pour la dernière liste affichée ;
+- se connecter change le réseau de toute la machine : il faut être root
+  (`sudo wifi connect NOM`). `wifi scan` et `wifi status` sont pour tout le monde ;
+- la connexion automatique est un service lancé une fois par `init` au démarrage
+  (`wifi auto`), donc avant même le login.
+
+### Ce qui est écrit : le calcul WPA2
+
+`user/lib/wpa/` (`wpa.h`, `wpa.c`), essayé par `make test-wpa` (`user/bin/wpatest.c`).
+
+Le mot de passe ne circule jamais. La box et l'appareil prouvent chacun qu'ils le
+connaissent, en quatre messages (« 4-way handshake ») :
+
+1. la box envoie un nombre aléatoire ;
+2. l'appareil tire le sien. Avec le mot de passe, les deux adresses et les deux
+   nombres, chaque côté calcule les mêmes trois clés. L'appareil envoie son nombre,
+   signé avec la première clé ;
+3. la box vérifie la signature (bon mot de passe), et envoie la clé de groupe,
+   chiffrée avec la deuxième clé et signée ;
+4. l'appareil vérifie la signature (c'est la vraie box) et accuse réception. La
+   troisième clé est donnée à la carte, qui chiffre tout ensuite.
+
+`wpa_receive` prend un message de la box et rend la réponse à envoyer, plus ce
+qu'il faut faire des clés. Elle ne touche ni à la carte ni au noyau, d'où le test
+sans radio : le programme de test joue la box. Il vérifie les calculs avec les
+valeurs d'exemple de la norme, un échange entier, et ce qui doit être refusé
+(mauvais mot de passe, message rejoué, message modifié). Un message 3 répété ne
+redonne pas la clé à la carte : c'est la parade à l'attaque « KRACK ».
+
+Seul WPA2 à mot de passe avec CCMP est géré. WPA3, WPA (TKIP) et WEP ne le sont pas.
+
+### Ce qui est écrit : `wifi scan`
+
+Le premier passage du ring 3 au ring 0 pour le Wi-Fi.
+
+| Morceau | Fichier | Rôle |
+|---|---|---|
+| L'appel système `SYS_WIFI` | `common/syscall.h`, `kernel/syscall/syscall.c` | `WIFI_GET` (la carte), `WIFI_SCAN` (chercher), `WIFI_NETWORKS` (lire la liste) |
+| La carte vue du noyau | `kernel/net/wifi.c`, `struct wifi_device` | le pilote s'y inscrit une fois sa carte démarrée ; une seule recherche à la fois |
+| La fonction `wifi()` | `user/lib/libc` (`denyx/network.h`) | l'appel système, pour les programmes |
+| La commande | `user/bin/wifi.c` | `wifi` (la carte), `wifi scan` (la liste) |
+
+Le pilote MediaTek s'inscrit après sa recherche du démarrage. Pour `wifi scan`, il
+rallume le MAC, écoute, puis l'éteint (`scan_again`). **À essayer sur le portable** :
+une deuxième recherche sur la vraie carte n'a jamais été faite. Si elle échoue, la
+raison s'affiche à l'écran, et `wifi` seul la redonne (« last search failed »).
+
+`make test-wifi-command` l'essaie sous QEMU avec une fausse carte (`wifi_test_device`),
+qui « entend » les six réseaux du test de la liste, et dont une borne accepte
+l'association.
+
+### Ce qui est écrit : s'associer (`wifi connect`)
+
+Avant les clés, la borne doit nous accepter : deux questions, deux réponses
+(authentification, puis association). `sudo wifi connect 1` le fait avec la borne
+numéro 1 de la dernière liste, montre ce qui est passé, puis quitte la borne :
+l'échange des clés n'est pas encore branché, et sans lui la borne nous renverrait
+au bout de quelques secondes.
+
+| Morceau | Fichier | Rôle |
+|---|---|---|
+| Les trames | `kernel/net/wifi_join.c` | fabriquer les deux demandes, lire les réponses et les renvois ; les mêmes pour toutes les cartes ; vérifié par `make test-wifi-scan` |
+| L'appel système | `WIFI_CONNECT`, `WIFI_DISCONNECT` (root) | `kernel/net/wifi.c` retrouve la borne dans la liste et appelle le pilote |
+| Le pilote | `join` et `leave` dans `mt7902.c` | tout ce qui dépend de la carte |
+
+Ce que fait le pilote MediaTek, dans l'ordre de Linux (mac80211 et `mt7921`) :
+
+| Étape | Commande au firmware | Dans Linux |
+|---|---|---|
+| Décrire la borne (une « station » dans la case 1 de sa table) | UNI `STA_REC_UPDATE` (0x03), état 0 | `mt7921_mac_sta_add` |
+| Rester sur son canal | UNI `ROC` (0x27), puis attendre le message « accordé » | `mt7921_set_roc` |
+| Émettre la demande d'authentification, attendre la réponse | une trame par l'anneau d'émission 0 | `mt76_connac2_mac_write_txwi` |
+| Pareil pour l'association | | |
+| Déclarer le réseau : son adresse, son canal | UNI `BSS_INFO_UPDATE` (0x02), deux fois | `mt76_connac_mcu_uni_add_bss` |
+| Redécrire la borne, état « associé », avec notre numéro | UNI `STA_REC_UPDATE` | `mt7921_mac_sta_event` |
+| Attendre 1,5 s le premier message de l'échange des clés | rien : on écoute | |
+
+C'est la première fois que denyx **émet** une trame. Devant elle, 64 octets : le
+descripteur d'émission, puis l'adresse de la trame en mémoire. Les trames de gestion
+partent au débit le plus lent (1 Mb/s en 2,4 GHz, 6 Mb/s en 5 GHz), le plus sûr.
+
+On n'annonce à la borne que les débits simples, jusqu'à 54 Mb/s : ni 802.11n, ni
+ac, ni ax. C'est plus lent que ce que la carte sait faire, mais bien plus court à
+écrire ; les débits rapides viendront quand la connexion marchera.
+
+**À essayer sur le portable.** Rien de tout cela n'a touché la vraie carte. Si
+`wifi connect` échoue, l'écran montre quatre lignes « join: » :
+
+| Ligne | Ce qu'elle dit |
+|---|---|
+| `channel granted N (status S) in T ms` | le firmware a-t-il donné le canal ; `granted 0` : jamais |
+| `F frames sent, R reports (errors E), X freed` | nos trames sont-elles parties ; `errors 1` : la borne n'a pas acquitté ; `0 reports` : la carte n'a rien émis |
+| `heard H frames, A from it (kinds K), M key messages` | entend-on la borne ; `kinds` a un bit par sorte de trame (bit 8 : ses balises, bit 11 : réponse d'authentification, bit 1 : réponse d'association, bit 18 : des données) |
+| `auth a code c, assoc a code c, left l code c` | ses réponses, et son renvoi éventuel |
+
+### Ce qui reste, dans l'ordre
+
+1. Essayer `wifi scan` puis `sudo wifi connect NUMÉRO` sur le portable.
+2. Un thread du noyau qui écoute la carte en permanence : aujourd'hui, elle n'est
+   lue que pendant une recherche ou une association.
+3. Demander le mot de passe (affiché), puis faire passer les messages de l'échange entre la carte et `wifi`, donner les
+   clés à la carte.
+4. `wlan0` et DHCP, puis `/etc/wifi.conf` et la connexion automatique.
+

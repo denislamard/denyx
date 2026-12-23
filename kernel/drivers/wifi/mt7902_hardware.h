@@ -478,4 +478,185 @@ struct debug_message {
 #define NIC_CAP_6G              0x18
 #define NIC_CAP_CHIP_CAP        0x20
 
+// ── Émettre une trame ──
+// Devant chaque trame, 64 octets : le descripteur d'émission (8 mots, struct
+// mt76_connac2 « txwi »), puis une liste d'adresses (struct mt76_connac_hw_txp) qui
+// dit où est la trame elle-même. La carte lit ces 64 octets tout de suite, et la
+// trame plus tard, au moment de l'émettre : la mémoire de la trame doit donc rester
+// intacte jusque-là.
+#define TXD0_FORMAT_FRAME       (0u << 23)      // MT_TX_TYPE_CT
+#define TXD0_QUEUE(q)           ((uint32_t)(q) << 25)
+#define QUEUE_MANAGEMENT        0x10            // MT_LMAC_ALTX0 : passe devant les données
+#define TXD1_WLAN_INDEX(i)      ((uint32_t)(i) & 0x3FF)     // la case du destinataire
+#define TXD1_HEADER_80211       (2u << 16)      // MT_HDR_FORMAT_802_11
+#define TXD1_HEADER_WORDS(n)    ((uint32_t)(n) << 11)       // taille de l'en-tête, par 2 octets
+#define TXD2_FRAME_TYPE(t)      ((uint32_t)(t) << 4)
+#define TXD2_SUB_TYPE(t)        ((uint32_t)(t))
+#define TXD2_HTC_VALID          (1u << 13)
+#define TXD2_FIX_RATE           (1u << 31)      // le débit est dans txd[6], pas au choix de la carte
+#define TXD3_REMAINING_TRIES(n) ((uint32_t)(n) << 11)
+#define TXD3_BA_DISABLE         (1u << 28)
+#define TXD5_PID(p)             ((uint32_t)(p) & 0xFF)      // numéro rendu dans le compte rendu
+#define TXD5_STATUS_TO_HOST     (1u << 10)      // on veut un compte rendu d'émission
+#define TXD6_FIXED_BW           (1u << 2)
+#define TXD6_RATE(r)            ((uint32_t)(r) << 16)
+#define RATE_CCK_1              0x00            // 1 Mb/s, le débit le plus robuste en 2,4 GHz
+#define RATE_OFDM_6             0x4B            // 6 Mb/s, pareil en 5 GHz (mode 1, index 11)
+#define TXD7_TYPE(t)            ((uint32_t)(t) << 20)
+#define TXD7_SUB_TYPE(t)        ((uint32_t)(t) << 16)
+#define FIRST_PID               3               // MT_PACKET_ID_FIRST : en dessous, pas de compte rendu
+
+struct frame_pointers {
+    uint16_t msdu_id[4];            // le jeton de la trame (bit 15 : valide)
+    struct {
+        uint32_t buffer0;
+        uint16_t length0, length1;  // bit 15 : dernier morceau
+        uint32_t buffer1;
+    } part[2];
+} __attribute__((packed, aligned(4)));
+_Static_assert(sizeof(struct frame_pointers) == 32, "mt7902: frame pointers");
+#define MSDU_ID_VALID           (1u << 15)
+#define PART_LAST               (1u << 15)
+
+// Ce que la carte rend après une émission, par les anneaux de réception
+#define RXD0_TYPE_TX_STATUS     0               // PKT_TYPE_TXS : émise ou non, acquittée ou non
+#define RXD0_TYPE_TX_FREE       6               // PKT_TYPE_TXRX_NOTIFY : des jetons sont libres
+#define TXS0_ERRORS(v)          ((v) >> 16 & 7) // bit 0 : pas d'acquittement, 1 : RTS, 2 : file
+
+// ── S'associer ──
+#define UNI_STA_REC_UPDATE      0x03            // décrire une station (ici : la borne)
+#define UNI_ROC                 0x27            // demander à rester sur un canal
+#define UNI_EVENT_ROC           0x27            // le canal est accordé
+#define UNI_OPTION_UNSOLICITED  (1u << 2)       // dans un message : personne ne l'a demandé
+
+#define WTBL_PEER               1               // la case de la borne (0 : émissions sans destinataire)
+
+// UNI_ROC, après 4 octets à zéro
+struct roc_acquire {
+    uint16_t tag, length;           // tag 0 (UNI_ROC_ACQUIRE)
+    uint8_t bss_index, token, control_channel, sco;
+    uint8_t band;                   // 1 : 2,4 GHz, 2 : 5 GHz, 3 : 6 GHz
+    uint8_t bw, center_channel, center_channel2;
+    uint8_t bw_from_ap, center_channel_from_ap, center_channel2_from_ap;
+    uint8_t request_type;           // 0 : pour s'associer (MT7921_ROC_REQ_JOIN)
+    uint32_t max_interval;          // en millisecondes
+    uint8_t dbdc_band;              // 0xFF : au choix
+    uint8_t reserved[3];
+} __attribute__((packed));
+_Static_assert(sizeof(struct roc_acquire) == 24, "mt7902: roc acquire");
+
+struct roc_abort {
+    uint16_t tag, length;           // tag 1 (UNI_ROC_ABORT)
+    uint8_t bss_index, token, dbdc_band, reserved[5];
+} __attribute__((packed));
+
+// Le message UNI_EVENT_ROC, après l'en-tête du message et 4 octets
+struct roc_grant {
+    uint16_t tag, length;
+    uint8_t bss_index, token, status, primary_channel, sco, band, width;
+    uint8_t center1, center2, request_type, dbdc_band, reserved;
+    uint32_t max_interval;
+} __attribute__((packed));
+
+// UNI_STA_REC_UPDATE : un en-tête, puis des boîtes (tag, taille, contenu)
+struct sta_header {
+    uint8_t bss_index, wlan_index_low;
+    uint16_t boxes;
+    uint8_t append;                 // 1 : on complète ce que le firmware sait déjà
+    uint8_t muar_index, wlan_index_high, reserved;
+} __attribute__((packed));
+
+#define STA_REC_BASIC           0
+#define STA_REC_RA              1
+#define STA_REC_STATE           7
+#define STA_REC_WTBL            13
+#define STA_REC_PHY             0x15
+#define CONNECTION_INFRA_STA    0x10001         // nous, face à une borne
+#define CONNECTION_INFRA_AP     0x10002         // la borne
+#define CONN_STATE_DISCONNECT   0
+#define CONN_STATE_PORT_SECURE  2
+#define STA_STATE_NONE          0
+#define STA_STATE_ASSOC         2
+
+struct sta_basic {
+    uint16_t tag, length;
+    uint32_t connection_type;
+    uint8_t connection_state, qos;
+    uint16_t aid;                   // notre numéro chez la borne
+    uint8_t peer[6];
+    uint16_t extra;                 // bit 0 : toujours ; bit 1 : nouvelle station
+} __attribute__((packed));
+
+struct sta_phy {
+    uint16_t tag, length;
+    uint16_t basic_rates;
+    uint8_t phy_type;               // bit 0 : 1 à 11 Mb/s, bit 1 : 6 à 54 en 2,4 GHz, bit 3 : en 5 GHz
+    uint8_t ampdu, rts_policy, rcpi, max_ampdu, reserved;
+} __attribute__((packed));
+
+struct sta_rates {
+    uint16_t tag, length;
+    uint16_t legacy;                // bits 0 à 3 : 1 à 11 Mb/s ; bits 6 à 13 : 6 à 54 Mb/s
+    uint8_t rx_mcs[10];
+} __attribute__((packed));
+
+struct sta_state {
+    uint16_t tag, length;
+    uint32_t flags;
+    uint8_t state, vht_opmode, action, reserved;
+} __attribute__((packed));
+
+// La boîte STA_REC_WTBL contient elle-même un en-tête et des boîtes : ce que la
+// carte range dans sa table des stations
+struct wtbl_header {
+    uint8_t wlan_index_low, operation;      // 1 : vider la case puis la régler
+    uint16_t boxes;
+    uint8_t wlan_index_high, reserved[3];
+} __attribute__((packed));
+
+struct wtbl_generic {
+    uint16_t tag, length;           // tag 0
+    uint8_t peer[6], muar_index, skip_tx, cf_ack, qos, mesh, adm;
+    uint16_t partial_aid;
+    uint8_t baf_enable, aad_om;
+} __attribute__((packed));
+
+struct wtbl_rx {
+    uint16_t tag, length;           // tag 1
+    uint8_t rcid, rca1, rca2, rv, reserved[4];
+} __attribute__((packed));
+
+struct wtbl_translation {
+    uint16_t tag, length;           // tag 6
+    uint8_t to_ds, from_ds, no_rx_translation, reserved;
+} __attribute__((packed));
+
+// UNI_BSS_INFO_UPDATE, après 4 octets (bss_index, 0, 0, 0)
+struct bss_basic {
+    uint16_t tag, length;           // tag 0
+    uint8_t active, omac_index, hw_bss_index, band_index;
+    uint32_t connection_type;
+    uint8_t connection_state;       // 0 : associé, 1 : pas associé
+    uint8_t wmm_index, bssid[6];
+    uint16_t bmc_tx_wlan_index, beacon_interval;
+    uint8_t dtim_period, phy_mode;  // bit 0 : 5 GHz, bits 1 et 2 : 2,4 GHz
+    uint16_t sta_index, nonht_basic_phy;
+    uint8_t phy_mode_ext, link_index;
+} __attribute__((packed));
+_Static_assert(sizeof(struct bss_basic) == 32, "mt7902: bss basic");
+
+struct bss_qos {
+    uint16_t tag, length;           // tag 15
+    uint8_t qos, pad[3];
+} __attribute__((packed));
+
+struct bss_channel {
+    uint16_t tag, length;           // tag 2 (UNI_BSS_INFO_RLM)
+    uint8_t control_channel, center_channel, center_channel2, bw;
+    uint8_t tx_streams, rx_streams, short_st, ht_op_info, sco;
+    uint8_t band;                   // 0 : 2,4 GHz, 1 : 5 GHz, 3 : 6 GHz
+    uint8_t pad[2];
+} __attribute__((packed));
+_Static_assert(sizeof(struct bss_channel) == 16, "mt7902: bss channel");
+
 #endif

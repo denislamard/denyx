@@ -61,6 +61,8 @@ enum {
     SYS_CLOCK,                      // microsecondes depuis le démarrage, pour mesurer
     SYS_CONSOLE_IMAGE,              // une image à la place du curseur : fichier ouvert,
                                     //     pixels, largeur, hauteur ; voir plus bas
+    SYS_WIFI,                       // WIFI_..., nombre, struct wifi_info ou liste de
+                                    //     struct wifi_network
 };
 
 // ── Les fichiers ──
@@ -253,6 +255,66 @@ struct interface_info {
     uint32_t mtu;
     uint64_t received, sent;        // paquets
     uint64_t received_bytes, sent_bytes, dropped;
+};
+
+// SYS_WIFI : la carte Wi-Fi et les réseaux qu'elle entend
+enum {
+    WIFI_GET = 0,                   // struct wifi_info ; 0 s'il n'y a pas de carte Wi-Fi
+    WIFI_SCAN = 1,                  // chercher les réseaux (quelques secondes) : leur nombre
+    WIFI_NETWORKS = 2,              // nombre de places, tableau de struct wifi_network :
+                                    //     ceux de la dernière recherche, du plus fort au
+                                    //     plus faible ; renvoie combien sont copiés
+    WIFI_CONNECT = 3,               // struct wifi_connect : s'associer à une borne de la
+                                    //     dernière recherche (root)
+    WIFI_DISCONNECT = 4,            // la quitter (root)
+};
+
+#define WIFI_SSID_MAX       32
+#define WIFI_NETWORKS_MAX   64
+
+// La protection d'un réseau : plusieurs bits à la fois sont possibles (une box
+// annonce souvent WPA2 et WPA3 ensemble)
+#define WIFI_SECURITY_WEP        (1u << 0)  // l'ancêtre, cassé depuis longtemps
+#define WIFI_SECURITY_WPA        (1u << 1)  // WPA 1 (TKIP)
+#define WIFI_SECURITY_WPA2       (1u << 2)  // WPA2 avec un mot de passe
+#define WIFI_SECURITY_WPA3       (1u << 3)  // WPA3 avec un mot de passe (SAE)
+#define WIFI_SECURITY_ENTERPRISE (1u << 4)  // un compte par personne (802.1X)
+#define WIFI_SECURITY_OWE        (1u << 5)  // chiffré sans mot de passe
+
+struct wifi_network {
+    uint8_t bssid[6];                   // l'adresse MAC de la borne
+    char    ssid[WIFI_SSID_MAX + 1];    // le nom du réseau ; vide s'il est caché
+    uint8_t band;                       // 2, 5 ou 6 (GHz)
+    uint8_t channel;
+    int8_t  signal;                     // en dBm : -40 très fort, -90 à peine audible
+    uint8_t security;                   // WIFI_SECURITY_..., 0 = réseau ouvert
+};
+
+struct wifi_info {
+    char driver[8];                 // « mt7902 »
+    uint8_t mac[6];                 // l'adresse matérielle de la carte
+    uint8_t associated;             // 1 : une borne nous a acceptés (pas encore de clés)
+    uint8_t reserved;
+    struct wifi_network network;    // cette borne
+    uint8_t reserved2;
+    uint16_t number;                // notre numéro chez elle
+    // La dernière association, réussie ou non, en chiffres
+    uint32_t frames_sent;           // trames données à la carte
+    uint32_t send_reports;          // comptes rendus d'émission reçus de la carte
+    uint32_t send_errors;           // bit 0 : une trame n'a pas été acquittée par la borne
+    uint32_t frames_heard;          // trames entendues de la borne
+    uint32_t key_messages;          // messages de l'échange des clés reçus d'elle
+    char problem[64];               // pourquoi la dernière recherche ou association a
+                                    //     échoué, ou pourquoi la borne nous a renvoyés
+};
+
+#define WIFI_ELEMENTS_MAX   64
+struct wifi_connect {
+    uint8_t bssid[6];               // la borne, telle que la recherche l'a donnée
+    uint8_t reserved;
+    uint8_t elements_size;
+    // Ajoutés tels quels à la demande d'association : la protection voulue
+    uint8_t elements[WIFI_ELEMENTS_MAX];
 };
 
 #endif

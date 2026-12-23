@@ -204,6 +204,20 @@ int wifi_scan_count(void)
     return count;
 }
 
+int wifi_scan_find(const uint8_t bssid[6], struct wifi_network *out)
+{
+    int found = 0;
+    uint64_t flags = spin_lock(&lock);
+    for (int i = 0; i < network_count && !found; i++) {
+        if (same_bytes(networks[i].bssid, bssid, 6)) {
+            *out = networks[i];
+            found = 1;
+        }
+    }
+    spin_unlock(&lock, flags);
+    return found;
+}
+
 int wifi_scan_results(struct wifi_network *out, int max)
 {
     uint64_t flags = spin_lock(&lock);
@@ -364,13 +378,11 @@ static int check(const struct wifi_network *n, uint8_t last_mac_byte, const char
         && n->channel == channel && n->signal == signal && n->security == security;
 }
 
-int wifi_scan_test(void)
+int wifi_scan_fake(void)
 {
     static uint8_t f[256];
-    static struct wifi_network list[8];
     static const uint8_t psk[] = { 2, 0 }, psk_sae[] = { 2, 8, 0 }, account[] = { 1, 0 };
     int ok = 1;
-    wifi_scan_start();
 
     // 1. Une box : WPA2 et WPA3, canal 6. Entendue sur le canal 5, où la carte écoutait.
     uint32_t size = make_frame(f, 0, 0x01, "denyx-box", 9, 6, 1, 1, psk_sae, 0);
@@ -401,6 +413,14 @@ int wifi_scan_test(void)
     ok &= !wifi_scan_frame(f, size, 2, 1, -30);
     f[0] = 0x80;
     ok &= !wifi_scan_frame(f, HEADER_SIZE + FIXED_SIZE - 1, 2, 1, -30);
+    return ok;
+}
+
+int wifi_scan_test(void)
+{
+    static struct wifi_network list[8];
+    wifi_scan_start();
+    int ok = wifi_scan_fake();
 
     ok &= wifi_scan_results(list, 8) == 6;
     ok &= check(&list[0], 0x01, "denyx-box", 2, 6, -40, WIFI_SECURITY_WPA2 | WIFI_SECURITY_WPA3);
@@ -416,5 +436,9 @@ int wifi_scan_test(void)
     ok &= same_text(text, "WPA2/WPA3");
     wifi_security_text(0, text, sizeof(text));
     ok &= same_text(text, "open");
+    if (!wifi_join_test()) {            // les trames de l'association (net/wifi_join.c)
+        kprintf("  wifi: join frames test FAILED\n");
+        ok = 0;
+    }
     return ok;
 }

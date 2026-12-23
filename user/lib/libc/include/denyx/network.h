@@ -8,6 +8,12 @@
 // NETWORK_GET : la carte n° index (1, ou 0 après la dernière). NETWORK_SET et
 // NETWORK_DHCP : celle nommée dans info (root).
 int network(int action, long index, struct interface_info *info);
+// La carte Wi-Fi. WIFI_GET : data est une struct wifi_info ; renvoie 0 sans carte.
+// WIFI_SCAN : cherche les réseaux (quelques secondes), renvoie leur nombre.
+// WIFI_NETWORKS : data est un tableau de `number` struct wifi_network ; renvoie
+// combien sont remplis. WIFI_CONNECT : data est une struct wifi_connect (root).
+// WIFI_DISCONNECT (root). En cas d'erreur : -1 et errno (ENODEV sans carte).
+int wifi(int action, long number, void *data);
 // L'adresse d'un nom, comme gethostbyname. errno vaut EUNKNOWNHOST si le nom n'en a pas.
 int resolve(const char *name, struct in_addr *address);
 int dns_server(struct in_addr *address);            // 1 s'il y en a un

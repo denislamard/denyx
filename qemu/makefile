@@ -208,6 +208,13 @@ test-wifi-scan: MESSAGE = wifi scan test passed
 test-wifi-scan:
 	$(run_test)
 
+# La commande wifi et son appel système, avec une fausse carte Wi-Fi dans le noyau
+test-wifi-command: WIFITEST = 1
+test-wifi-command: PROGRAM = /bin/wifitest
+test-wifi-command: MESSAGE = wifi command test passed
+test-wifi-command:
+	$(run_test)
+
 # Sans contrôleur PS/2, le noyau doit le dire et continuer
 test-no-keyboard: MACHINE = ,i8042=off
 test-no-keyboard: MESSAGE = no PS/2 controller found
@@ -376,6 +383,13 @@ test-sudo:
 	    grep -a -q "$$text" $$log || { echo "TEST FAILED ($@: $$text, see $$log)"; exit 1; }; \
 	done
 
+# WPA2 : le calcul des clés et l'échange des quatre messages, sans carte Wi-Fi
+test-wpa: PROGRAM = /bin/wpatest
+test-wpa: TIMEOUT = 60
+test-wpa: MESSAGE = wpa test passed
+test-wpa:
+	$(run_test)
+
 # init lance des services, les relance, obéit à « service », puis arrête tout
 test-init: PROGRAM = /bin/inittest
 test-init: TIMEOUT = 90
@@ -521,4 +535,4 @@ $(USB_NETWORK_TESTS):
         test-usb-keyboard test-usb-hotplug test-no-keyboard test-files test-shell \
         test-shell-language test-edit test-jobs test-sudo test-init test-user test-libc test-tcc test-usb-disk test-usb-late test-no-root \
         test-login test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-consoles \
-        test-network $(USB_NETWORK_TESTS) test-wifi-firmware test-mt7902-firmware test-wifi-scan test-crash $(CRASH_TESTS)
+        test-network $(USB_NETWORK_TESTS) test-wifi-firmware test-mt7902-firmware test-wifi-scan test-wifi-command test-wpa test-crash $(CRASH_TESTS)

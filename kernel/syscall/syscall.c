@@ -17,6 +17,7 @@
 #include "lib/string.h"
 #include "mm/heap.h"
 #include "net/socket.h"
+#include "net/wifi.h"
 #include "proc/pipe.h"
 #include "proc/process.h"
 
@@ -581,6 +582,43 @@ static int64_t sys_console_size(struct interrupt_frame *f)
 }
 
 // Les pixels viennent du programme : on en prend une copie, que la console garde
+// La carte Wi-Fi : la voir, chercher les réseaux, lire la liste
+static int64_t sys_wifi(struct interrupt_frame *f)
+{
+    if (f->rdi == WIFI_GET) {
+        struct wifi_info info;
+        int64_t result = wifi_call(WIFI_GET, 0, &info);
+        int error = result == 1 ? user_write(f->rdx, &info, sizeof(info)) : 0;
+        return error ? error : result;
+    }
+    if (f->rdi == WIFI_CONNECT || f->rdi == WIFI_DISCONNECT) {
+        // Changer de réseau concerne toute la machine : root seulement
+        struct wifi_connect request;
+        if (identity_current()->uid)
+            return ERROR_NOT_PERMITTED;
+        if (f->rdi == WIFI_DISCONNECT)
+            return wifi_call(WIFI_DISCONNECT, 0, 0);
+        int error = user_read(&request, f->rdx, sizeof(request));
+        return error ? error : wifi_call(WIFI_CONNECT, 0, &request);
+    }
+    if (f->rdi != WIFI_NETWORKS)
+        return wifi_call((int)f->rdi, 0, 0);
+    uint64_t max = f->rsi < WIFI_NETWORKS_MAX ? f->rsi : WIFI_NETWORKS_MAX;
+    if (!max)
+        return 0;
+    struct wifi_network *list = kmalloc(max * sizeof(*list));  // trop gros pour la pile
+    if (!list)
+        return ERROR_NO_MEMORY;
+    int64_t count = wifi_call(WIFI_NETWORKS, max, list);
+    if (count > 0) {
+        int error = user_write(f->rdx, list, (uint64_t)count * sizeof(*list));
+        if (error)
+            count = error;
+    }
+    kfree(list);
+    return count;
+}
+
 static int64_t sys_console_image(struct interrupt_frame *f)
 {
     uint32_t columns, rows, scale, cell_width, cell_height;
@@ -847,7 +885,7 @@ static const handler handlers[] = {
     [SYS_SHUTDOWN] = sys_shutdown, [SYS_BIND] = sys_bind, [SYS_LISTEN] = sys_listen,
     [SYS_SOCKET_NAME] = sys_socket_name, [SYS_PEER_NAME] = sys_peer_name,
     [SYS_SET_OPTION] = sys_set_option, [SYS_NETWORK] = sys_network, [SYS_CLOCK] = sys_clock,
-    [SYS_CONSOLE_IMAGE] = sys_console_image,
+    [SYS_CONSOLE_IMAGE] = sys_console_image, [SYS_WIFI] = sys_wifi,
 };
 #define HANDLER_COUNT (sizeof(handlers) / sizeof(handlers[0]))
 

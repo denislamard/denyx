@@ -32,6 +32,8 @@
 #   make test-wifi-firmware  lit le microcode de la carte Wi-Fi sur le disque
 #   make test-mt7902-firmware  de même pour les deux fichiers de la carte MediaTek
 #   make test-wifi-scan        la liste des réseaux Wi-Fi, avec de fausses annonces
+#   make test-wifi-command     la commande wifi, avec une fausse carte
+#   make test-wpa              WPA2 : les clés et l'échange des quatre messages, sans carte
 #   make sdk         prépare build/sdk/ : denyx-cc, pour compiler sur ce PC avec clang
 #   make image       fabrique build/denyx.img, l'image pour clé USB
 #   make usb DEV=/dev/sdX   écrit cette image sur une clé USB (efface la clé)
@@ -74,7 +76,7 @@ TESTS = test test-memory test-smp test-sched test-keyboard test-usb-keyboard \
         test-usb-hotplug test-no-keyboard test-files test-shell test-shell-language \
         test-edit test-jobs test-login test-sudo test-init test-user test-libc test-tcc \
         test-usb-disk test-usb-late test-no-root test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-img test-consoles \
-        test-network test-usb-network test-usb-network-rndis test-usb-network-hub test-wifi-firmware test-mt7902-firmware test-wifi-scan test-crash
+        test-network test-usb-network test-usb-network-rndis test-usb-network-hub test-wifi-firmware test-mt7902-firmware test-wifi-scan test-wifi-command test-wpa test-crash
 run $(TESTS): image
 	@$(MAKE) -C qemu $@
 

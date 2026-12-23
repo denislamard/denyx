@@ -81,6 +81,13 @@
 #define START_TRIES     2                       // Linux recommence jusqu'à dix fois
 #define LOG_LINES       2                       // du journal du firmware, les dernières
 #define LOG_WIDTH       96
+#define FRAME_SLOTS     16                      // tampons d'émission, à tour de rôle
+#define FRAME_SLOT_SIZE 2048
+#define FRAME_AT        64                      // la trame, après descripteur et adresses
+#define CHANNEL_MS      1000                    // durée demandée sur un canal, comme Linux
+#define REPLY_MS        300                     // attente d'une réponse de la borne
+#define REPLY_TRIES     3
+#define KEY_WAIT_MS     1500                    // attente du premier message de clé
 
 #define PCI_VENDOR_MEDIATEK 0x14C3
 #define PCI_DEVICE_MT7902   0x7902
@@ -162,6 +169,24 @@ struct card {
     uint32_t frames, announcements, others;
 
     int signal, interrupts;
+
+    // Les trames à émettre : FRAME_SLOTS tampons, qui servent à tour de rôle
+    uint8_t *tx_frames;
+    uint32_t tx_next;
+
+    // L'association à une borne (voir join)
+    struct {
+        int active;                 // on regarde ce que la borne nous envoie
+        int joined;
+        uint8_t bssid[6];
+        int band;
+        uint8_t token;              // numéro de la demande de canal
+        int granted, grant_status, grant_channel, grant_ms;
+        int auth_seen, assoc_seen, left, key_seen;
+        uint16_t auth_code, assoc_code, number, left_code;
+        uint32_t sent, reports, errors, freed;  // émissions, comptes rendus, jetons rendus
+        uint32_t heard, from_ap, kinds, key_messages;
+    } join;
 
     // Ce qui s'est passé, pour l'afficher
     const char *step;               // ce qu'on était en train de faire
@@ -490,6 +515,9 @@ static const char *prepare_rings(struct card *c)
     c->rx_data.message = shared_pages(c, pages_for(MESSAGE_MAX));
     if (!c->rx_event.message || !c->rx_data.message)
         return "out of memory for the messages";
+    c->tx_frames = shared_pages(c, pages_for(FRAME_SLOTS * FRAME_SLOT_SIZE));
+    if (!c->tx_frames)
+        return "no memory below 4 GB for the frames to send";
     return 0;
 }
 
@@ -727,6 +755,60 @@ static uint32_t word(const uint8_t *m, uint32_t index)
     return v;
 }
 
+static int same_mac(const uint8_t *a, const uint8_t *b)
+{
+    for (int i = 0; i < 6; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
+
+// Une trame entendue pendant qu'on s'associe, ou après : la réponse de la borne,
+// son renvoi, ou le premier message de l'échange des clés
+static void on_join_frame(struct card *c, const uint8_t *f, uint32_t size)
+{
+    c->join.heard++;
+    if (size < 24)
+        return;
+    uint8_t type = f[0] & 0x0C;         // 0 : gestion, 8 : données
+    if (same_mac(f + 10, c->join.bssid)) {
+        c->join.from_ap++;
+        // Un bit par sorte de trame : 0 à 15 pour la gestion, 16 à 19 pour le reste
+        c->join.kinds |= 1u << (type ? 16 + (type >> 2) : f[0] >> 4);
+    }
+    uint16_t code, number;
+    switch (wifi_join_frame(f, size, c->mac, c->join.bssid, &code, &number)) {
+    case WIFI_FRAME_AUTH:
+        c->join.auth_code = code;
+        c->join.auth_seen = 1;
+        return;
+    case WIFI_FRAME_ASSOC:
+        c->join.assoc_code = code;
+        c->join.number = number;
+        c->join.assoc_seen = 1;
+        return;
+    case WIFI_FRAME_LEFT:
+        c->join.left_code = code;
+        c->join.left = 1;
+        if (c->join.joined)
+            wifi_left(code);
+        return;
+    }
+    // Des données en clair, de la borne, pour nous : un message de l'échange des
+    // clés s'il porte le numéro de protocole 0x888E, après huit octets d'enrobage
+    static const uint8_t wrapping[8] = { 0xAA, 0xAA, 0x03, 0, 0, 0, 0x88, 0x8E };
+    uint32_t header = (f[0] & 0x80) ? 26 : 24;      // deux octets de plus avec la « QoS »
+    if (type != 0x08 || (f[1] & 0x40) || size < header + 8 + 4
+        || !same_mac(f + 4, c->mac) || !same_mac(f + 10, c->join.bssid))
+        return;
+    for (int i = 0; i < 8; i++)
+        if (f[header + i] != wrapping[i])
+            return;
+    c->join.key_messages++;
+    c->join.key_seen = 1;
+    wifi_key_frame(f + header + 8, size - header - 8);
+}
+
 // Une trame entendue par la radio. On passe le descripteur que la carte a posé
 // devant (voir mt7902_hardware.h), et on donne la trame 802.11 à la liste des
 // réseaux, avec le canal et la force du signal lus dans le descripteur.
@@ -769,6 +851,8 @@ static void on_frame(struct card *c, const uint8_t *m, uint32_t size)
     } else if (channel > 14) {
         band = 5;
     }
+    if (c->join.active)
+        on_join_frame(c, m + at, size - at);
     if (wifi_scan_frame(m + at, size - at, band, channel, signal))
         c->announcements++;
 }
@@ -812,12 +896,35 @@ static int dispatch(struct card *c, const uint8_t *m, uint32_t size, uint8_t seq
         on_frame(c, m, size);
         return 0;
     }
+    if (type == RXD0_TYPE_TX_STATUS) {
+        // Un compte rendu par trame émise, de 8 mots, après 2 mots d'en-tête
+        for (uint32_t at = 2; (at + 8) * 4 <= size; at += 8) {
+            c->join.reports++;
+            c->join.errors |= TXS0_ERRORS(word(m, at));
+        }
+        return 0;
+    }
+    if (type == RXD0_TYPE_TX_FREE) {
+        c->join.freed++;                // la carte a fini avec des tampons d'émission
+        return 0;
+    }
     if (type != RXD0_TYPE_EVENT || size < sizeof(struct event_header)) {
-        c->others++;                    // des comptes rendus d'émission, par exemple
+        c->others++;
         return 0;
     }
     const struct event_header *e = (const struct event_header *)m;
     c->events++;
+    // Le canal demandé est à nous. Ce message porte le même numéro (0x27) qu'une
+    // ligne du journal du firmware : c'est le bit « non sollicité » qui les distingue.
+    if ((e->option & UNI_OPTION_UNSOLICITED) && e->eid == UNI_EVENT_ROC
+        && size >= sizeof(*e) + 4 + sizeof(struct roc_grant)) {
+        struct roc_grant grant;
+        memcpy(&grant, m + sizeof(*e) + 4, sizeof(grant));
+        c->join.grant_status = grant.status;
+        c->join.grant_channel = grant.primary_channel;
+        c->join.granted = 1;
+        return 0;
+    }
     switch (e->eid) {                   // ceux-là ne répondent jamais à une commande
     case EVENT_SCAN_DONE:
         c->scan_done = 1;
@@ -1141,30 +1248,6 @@ static void stop(struct card *c)
 
 // ── Ce qu'on affiche ──
 // Le premier incident vu par watch, et la dernière réparation. Une seule fois.
-static void print_incident(struct card *c)
-{
-    if (c->incidents <= c->printed)
-        return;
-    if (!c->printed) {
-        kprintf("  wifi: INCIDENT %lu us after the firmware started: rings off %s command %d\n",
-                c->first.at_us, c->first.waiting ? "while waiting for the answer to"
-                                                 : "before sending", c->first.command);
-        kprintf("  wifi: it was %s; all was well %lu us earlier (command %d)\n", c->first.step,
-                c->first.well_us, c->first.well_command);
-        kprintf("  wifi: then: config %08x, MCU %08x, causes %08x, flag %08x, owner %x, state %x, "
-                "card %u/%u\n", c->first.config, c->first.mcu, c->first.causes, c->first.flag,
-                c->first.owner, c->first.state, c->first.command_card, c->first.event_card);
-    }
-    c->printed = c->incidents;
-    if (c->repairs)
-        kprintf("  wifi: %d repairs, last answered at %08x: reset after %d ms, recovered after "
-                "%d ms, back after %d ms\n", c->repairs, c->repair.answer, c->repair.reset_ms,
-                c->repair.recovered_ms, c->repair.normal_ms);
-    if (c->silent || c->incidents > 1)
-        kprintf("  wifi: %d incidents in all, %d without a request from the firmware, "
-                "%d ring restarts\n", c->incidents, c->silent, c->restarted);
-}
-
 static void print_log(struct card *c)
 {
     int count = c->logs < LOG_LINES ? c->logs : LOG_LINES;
@@ -1172,10 +1255,37 @@ static void print_log(struct card *c)
         kprintf("  wifi: firmware log %d: %s\n", i + 1, c->log[i % LOG_LINES]);
 }
 
+// Les lignes restent courtes : une photo de l'écran coupe vite le bord droit
+static void print_incident(struct card *c)
+{
+    if (c->incidents <= c->printed)
+        return;
+    if (!c->printed) {
+        kprintf("  wifi: INCIDENT at %lu us, command %d (%s): rings cut by the card\n",
+                c->first.at_us, c->first.command,
+                c->first.waiting ? "waiting for its answer" : "before sending it");
+        kprintf("  wifi: during: %s; fine %lu us before\n", c->first.step, c->first.well_us);
+        kprintf("  wifi: then: config %08x, MCU %08x, causes %08x, flag %08x, owner %x, state %x\n",
+                c->first.config, c->first.mcu, c->first.causes, c->first.flag, c->first.owner,
+                c->first.state);
+    }
+    c->printed = c->incidents;
+    if (c->repairs)
+        kprintf("  wifi: %d repairs via %08x: reset %d ms, recovered %d ms, back %d ms; card %u/%u\n",
+                c->repairs, c->repair.answer, c->repair.reset_ms, c->repair.recovered_ms,
+                c->repair.normal_ms, c->first.command_card, c->first.event_card);
+    if (c->silent || c->incidents > 1)
+        kprintf("  wifi: %d incidents in all, %d without a request, %d ring restarts\n",
+                c->incidents, c->silent, c->restarted);
+    print_log(c);                       // le firmware dit peut-être pourquoi
+}
+
 static void print_state(struct card *c)
 {
+    int printed = c->printed;
     print_incident(c);
-    print_log(c);
+    if (c->printed == printed)          // sinon print_incident vient de l'afficher
+        print_log(c);
     kprintf("  wifi: stopped while %s, last status %d, command %d\n",
             c->step ? c->step : "starting", c->last_status, c->commands);
     kprintf("  wifi: state %08x, ownership %08x, DMA config %08x, flag %08x, causes seen %08x, "
@@ -1461,6 +1571,18 @@ static const char *scan(struct card *c, uint64_t *took_ms)
     return problem;
 }
 
+// Éteint le MAC et ferme les interruptions : entre deux recherches, personne ne lit
+// les trames que la carte entendrait
+static void mac_off(struct card *c)
+{
+    uint8_t off[4] = { 0, 0 };
+    c->step = "switching the MAC off";
+    const char *problem = command(c, KIND_EXT, EXT_MAC_INIT_CTRL, off, sizeof(off), 1);
+    if (problem)
+        kprintf("  wifi: could not switch the MAC off: %s\n", problem);
+    window_write(c, HOST_INT_ENA, 0);
+}
+
 // Cherche les réseaux, les affiche, puis éteint le MAC : personne ne lira les trames
 // suivantes avant l'étape de la connexion. Renvoie 0, ou ce qui ne va pas.
 static const char *search_networks(struct card *c)
@@ -1480,18 +1602,424 @@ static const char *search_networks(struct card *c)
         return problem;
     }
     print_incident(c);
-    uint8_t mac_off[4] = { 0, 0 };
-    c->step = "switching the MAC off";
-    const char *off = command(c, KIND_EXT, EXT_MAC_INIT_CTRL, mac_off, sizeof(mac_off), 1);
-    if (off)
-        kprintf("  wifi: could not switch the MAC off: %s\n", off);
-    window_write(c, HOST_INT_ENA, 0);
+    mac_off(c);
     kprintf("  wifi: SCAN DONE, %d networks found (not connected yet: next step)\n",
             wifi_scan_count());
     return 0;
 }
 
+// Une recherche demandée plus tard, par un programme (commande wifi scan) : rallume
+// le MAC, écoute, l'éteint. Rien ne s'affiche si tout va bien : l'écran est à
+// l'utilisateur, c'est son programme qui montre la liste.
+static const char *scan_again(void *card)
+{
+    struct card *c = card;
+    uint64_t took_ms = 0;
+    uint8_t mac_on[4] = { 1, 0 };
+    window_write(c, HOST_INT_ENA, INT_USED);
+    c->step = "switching the MAC on";
+    const char *problem = command(c, KIND_EXT, EXT_MAC_INIT_CTRL, mac_on, sizeof(mac_on), 1);
+    if (!problem)
+        problem = scan(c, &took_ms);
+    if (problem) {
+        // Rare, et sans cela on ne saurait rien : tant pis pour l'écran
+        kprintf("  wifi: scan failed while %s: %s\n", c->step, problem);
+        print_state(c);
+        window_write(c, HOST_INT_ENA, 0);
+        return problem;
+    }
+    mac_off(c);
+    return 0;
+}
+
 // Lit un des deux fichiers. Renvoie 0, ou ce qui ne va pas, déjà affiché.
+// ── S'associer à une borne ──
+// L'ordre est celui de Linux (mac80211 et mt7921) :
+//   1. décrire la borne au firmware (une « station » de plus dans sa table) ;
+//   2. lui demander de rester sur le canal de la borne ;
+//   3. s'authentifier, puis s'associer : deux questions, deux réponses ;
+//   4. dire au firmware que le réseau est à nous (son adresse, son canal).
+// Les clés viennent ensuite, par l'échange des quatre messages.
+
+// Émet une trame de gestion vers la borne. La carte la répète elle-même jusqu'à
+// quinze fois si la borne ne l'acquitte pas.
+static const char *send_frame(struct card *c, const uint8_t *frame, uint32_t size)
+{
+    if (size < 24 || size > FRAME_SLOT_SIZE - FRAME_AT)
+        return "frame too long to send";
+    const char *problem = watch(c, 0);
+    if (problem)
+        return problem;
+    uint32_t token = c->tx_next++ % FRAME_SLOTS;
+    uint8_t *memory = c->tx_frames + token * FRAME_SLOT_SIZE;
+    uint32_t type = frame[0] >> 2 & 3, sub_type = frame[0] >> 4;
+    uint32_t txd[8] = { 0 };
+    txd[0] = TXD0_BYTES(size + sizeof(txd)) | TXD0_FORMAT_FRAME | TXD0_QUEUE(QUEUE_MANAGEMENT);
+    txd[1] = TXD1_LONG_FORMAT | TXD1_WLAN_INDEX(WTBL_PEER) | TXD1_HEADER_80211
+           | TXD1_HEADER_WORDS(24 / 2);
+    txd[2] = TXD2_FRAME_TYPE(type) | TXD2_SUB_TYPE(sub_type) | TXD2_FIX_RATE | TXD2_HTC_VALID;
+    txd[3] = TXD3_REMAINING_TRIES(15) | TXD3_BA_DISABLE;
+    txd[5] = TXD5_PID(FIRST_PID + c->join.sent % 100) | TXD5_STATUS_TO_HOST;
+    txd[6] = TXD6_FIXED_BW | TXD6_RATE(c->join.band == 2 ? RATE_CCK_1 : RATE_OFDM_6);
+    txd[7] = TXD7_TYPE(type) | TXD7_SUB_TYPE(sub_type);
+    struct frame_pointers pointers;
+    memset(&pointers, 0, sizeof(pointers));
+    pointers.msdu_id[0] = (uint16_t)(token | MSDU_ID_VALID);
+    pointers.part[0].buffer0 = (uint32_t)virt_to_phys(memory + FRAME_AT);
+    pointers.part[0].length0 = (uint16_t)(size | PART_LAST);
+    memcpy(memory, txd, sizeof(txd));
+    memcpy(memory + sizeof(txd), &pointers, sizeof(pointers));
+    memcpy(memory + FRAME_AT, frame, size);
+
+    struct ring *r = &c->tx_data;
+    volatile struct ring_slot *slot = &r->slots[r->head];
+    slot->buffer = (uint32_t)virt_to_phys(memory);
+    slot->buffer1 = 0;
+    slot->info = 0;
+    slot->control = SLOT_LENGTH(FRAME_AT) | SLOT_LAST;
+    r->head = (r->head + 1) % r->count;
+    ring_write(c, r, RING_CPU_INDEX, r->head);
+    c->join.sent++;
+    // La carte lit les 64 octets en quelques microsecondes
+    for (uint64_t start = clock_us(); ring_read(c, r, RING_DMA_INDEX) != r->head;) {
+        if (clock_us() - start >= 100000)
+            return "the card did not take the frame";
+        cpu_pause();
+    }
+    return 0;
+}
+
+// Sert la carte jusqu'à ce que *flag soit vrai, pendant `ms` au plus. Renvoie ce qui
+// ne va pas avec la carte ; si elle va bien, c'est *flag qui dit si c'est arrivé.
+static const char *wait_flag(struct card *c, const int *flag, uint64_t ms)
+{
+    uint64_t start = now_ms();
+    int incidents = c->incidents;
+    for (;;) {
+        service(c, 0);
+        if (*flag)
+            return 0;
+        const char *problem = watch(c, 1);
+        if (!problem && c->incidents != incidents)
+            problem = "the card switched its rings off while joining";
+        if (problem)
+            return problem;
+        if (now_ms() - start >= ms)
+            return 0;
+        doze(c);
+    }
+}
+
+// Rend le canal demandé par stay_on_channel
+static void release_channel(struct card *c)
+{
+    struct __attribute__((packed)) {
+        uint8_t reserved[4];
+        struct roc_abort abort;
+    } request = { .abort = { .tag = 1, .length = sizeof(struct roc_abort),
+                             .token = c->join.token, .dbdc_band = 0xFF } };
+    command(c, KIND_UNI, UNI_ROC, &request, sizeof(request), 0);
+}
+
+// Demande au firmware de rester `ms` millisecondes sur le canal de la borne : sans
+// cela, il n'émet rien. Sa réponse (« accordé ») arrive par dispatch.
+static const char *stay_on_channel(struct card *c, const struct wifi_network *n, uint32_t ms)
+{
+    struct __attribute__((packed)) {
+        uint8_t reserved[4];
+        struct roc_acquire roc;
+    } request = { .roc = {
+        .length = sizeof(struct roc_acquire), .token = ++c->join.token,
+        .control_channel = n->channel, .band = n->band == 2 ? 1 : 2,
+        .center_channel = n->channel, .center_channel_from_ap = n->channel,
+        .max_interval = ms, .dbdc_band = 0xFF,
+    } };
+    c->join.granted = 0;
+    const char *problem = command(c, KIND_UNI, UNI_ROC, &request, sizeof(request), 0);
+    if (problem)
+        return problem;
+    uint64_t start = now_ms();
+    problem = wait_flag(c, &c->join.granted, 1000);
+    c->join.grant_ms = (int)(now_ms() - start);
+    if (!problem && !c->join.granted) {
+        release_channel(c);
+        problem = "the firmware did not give the channel";
+    }
+    return problem;
+}
+
+// Ajoute une boîte (tag, taille, contenu) à un message, et renvoie la nouvelle taille
+static uint32_t add_box(uint8_t *m, uint32_t at, const void *box, uint32_t size)
+{
+    memcpy(m + at, box, size);
+    return at + size;
+}
+
+// Les trois boîtes de la table des stations : à qui est la case, comment recevoir
+// ses trames, et le sens des trames de données (vers la borne)
+static uint32_t add_table_boxes(uint8_t *m, uint32_t at, int index, const uint8_t peer[6],
+                                uint8_t muar_index, uint16_t aid, int fill)
+{
+    struct __attribute__((packed)) {
+        uint16_t tag, length;
+        struct wtbl_header header;
+    } table = { .tag = STA_REC_WTBL, .length = sizeof(table),
+                .header = { .wlan_index_low = (uint8_t)index, .operation = 1 } };
+    struct wtbl_generic generic = { .tag = 0, .length = sizeof(generic),
+                                    .muar_index = muar_index, .partial_aid = aid };
+    struct wtbl_rx rx = { .tag = 1, .length = sizeof(rx), .rca1 = 1, .rca2 = 1, .rv = 1 };
+    struct wtbl_translation translation = { .tag = 6, .length = sizeof(translation),
+                                            .to_ds = 1, .no_rx_translation = 1 };
+    memcpy(generic.peer, peer, 6);
+    if (fill) {
+        table.header.boxes = 3;
+        table.length += sizeof(generic) + sizeof(rx) + sizeof(translation);
+    }
+    at = add_box(m, at, &table, sizeof(table));
+    if (fill) {
+        at = add_box(m, at, &generic, sizeof(generic));
+        at = add_box(m, at, &rx, sizeof(rx));
+        at = add_box(m, at, &translation, sizeof(translation));
+    }
+    return at;
+}
+
+// Décrit la borne au firmware, dans la case WTBL_PEER (mt7921_mcu_sta_update).
+// `state` : STA_STATE_NONE avant de lui parler, STA_STATE_ASSOC une fois associé,
+// avec notre numéro `aid`. `present` à 0 : l'oublier.
+static const char *describe_peer(struct card *c, const struct wifi_network *n, int state,
+                                 uint16_t aid, int present)
+{
+    uint8_t m[160];
+    struct sta_header header = { .wlan_index_low = WTBL_PEER, .append = 1,
+                                 .boxes = present ? 5 : 2 };
+    struct sta_basic basic = {
+        .tag = STA_REC_BASIC, .length = sizeof(basic), .connection_type = CONNECTION_INFRA_AP,
+        .connection_state = present ? CONN_STATE_PORT_SECURE : CONN_STATE_DISCONNECT,
+        .aid = aid, .extra = (uint16_t)(1 | (present && state != STA_STATE_ASSOC ? 2 : 0)),
+    };
+    memcpy(basic.peer, n->bssid, 6);
+    uint32_t at = add_box(m, 0, &header, sizeof(header));
+    at = add_box(m, at, &basic, sizeof(basic));
+    if (present) {
+        // Les débits simples seulement, ceux de la demande d'association
+        // (wifi_assoc_request) : de 1 à 54 Mb/s en 2,4 GHz, de 6 à 54 en 5 GHz
+        struct sta_phy phy = {
+            .tag = STA_REC_PHY, .length = sizeof(phy),
+            .basic_rates = n->band == 2 ? 0x000F : 0x0015,
+            .phy_type = n->band == 2 ? 0x03 : 0x08,
+            .rcpi = (uint8_t)(2 * (n->signal + 110)),
+        };
+        struct sta_rates rates = { .tag = STA_REC_RA, .length = sizeof(rates),
+                                   .legacy = n->band == 2 ? 0x3FCF : 0x3FC0 };
+        struct sta_state sta_state = { .tag = STA_REC_STATE, .length = sizeof(sta_state),
+                                       .state = (uint8_t)state };
+        at = add_box(m, at, &phy, sizeof(phy));
+        at = add_box(m, at, &rates, sizeof(rates));
+        at = add_box(m, at, &sta_state, sizeof(sta_state));
+    }
+    at = add_table_boxes(m, at, WTBL_PEER, n->bssid, 0, aid, present);
+    return uni_command(c, UNI_STA_REC_UPDATE, m, at);
+}
+
+// Notre propre case (WTBL_RESERVED), une fois associé : c'est par elle que
+// passent les trames que la borne envoie à tout le monde
+static const char *describe_self(struct card *c, const struct wifi_network *n)
+{
+    uint8_t m[64];
+    struct sta_header header = { .wlan_index_low = WTBL_RESERVED, .append = 1, .boxes = 1,
+                                 .muar_index = 0xE };
+    uint32_t at = add_box(m, 0, &header, sizeof(header));
+    at = add_table_boxes(m, at, WTBL_RESERVED, n->bssid, 0xE, 0, 1);
+    return uni_command(c, UNI_STA_REC_UPDATE, m, at);
+}
+
+// Dit au firmware à quel réseau on appartient (mt76_connac_mcu_uni_add_bss), ou,
+// avec `n` à 0, qu'on n'appartient plus à aucun
+static const char *declare_network(struct card *c, const struct wifi_network *n)
+{
+    struct __attribute__((packed)) {
+        uint8_t bss_index, pad[3];
+        struct bss_basic basic;
+        struct bss_qos qos;
+    } network = {
+        .basic = { .tag = 0, .length = sizeof(struct bss_basic), .active = 1,
+                   .connection_type = CONNECTION_INFRA_STA, .connection_state = !n,
+                   .bmc_tx_wlan_index = WTBL_RESERVED, .sta_index = WTBL_RESERVED },
+        .qos = { .tag = 15, .length = sizeof(struct bss_qos) },
+    };
+    if (!n)     // comme au démarrage (prepare_radio) : la seule première boîte
+        return uni_command(c, UNI_BSS_INFO_UPDATE, &network, 4 + sizeof(struct bss_basic));
+    memcpy(network.basic.bssid, n->bssid, 6);
+    network.basic.beacon_interval = 100;        // la valeur de presque toutes les bornes
+    network.basic.dtim_period = 1;
+    network.basic.phy_mode = n->band == 2 ? 0x06 : 0x01;
+    network.basic.nonht_basic_phy = n->band == 2 ? 0x03 : 0x08;
+    const char *problem = uni_command(c, UNI_BSS_INFO_UPDATE, &network, sizeof(network));
+    if (problem)
+        return problem;
+    // Son canal, large de 20 MHz
+    struct __attribute__((packed)) {
+        uint8_t bss_index, pad[3];
+        struct bss_channel channel;
+    } place = { .channel = {
+        .tag = 2, .length = sizeof(struct bss_channel), .control_channel = n->channel,
+        .center_channel = n->channel, .tx_streams = (uint8_t)c->antennas,
+        .rx_streams = (uint8_t)((1u << c->antennas) - 1), .short_st = 1,
+        .band = n->band == 2 ? 0 : 1,
+    } };
+    return uni_command(c, UNI_BSS_INFO_UPDATE, &place, sizeof(place));
+}
+
+// Envoie une demande et attend que la borne y réponde (*seen). La carte répète
+// déjà chaque trame ; on redemande quand même, la réponse peut s'être perdue.
+static const char *ask(struct card *c, const uint8_t *frame, uint32_t size, const int *seen)
+{
+    for (int try = 0; try < REPLY_TRIES && !*seen && !c->join.left; try++) {
+        const char *problem = send_frame(c, frame, size);
+        if (!problem)
+            problem = wait_flag(c, seen, REPLY_MS);
+        if (problem)
+            return problem;
+    }
+    return 0;
+}
+
+static const char *join_steps(struct card *c, const struct wifi_network *n, const uint8_t *more,
+                              uint32_t more_size)
+{
+    static uint8_t frame[WIFI_FRAME_MAX];
+    c->step = "switching the MAC on";
+    uint8_t mac_on[4] = { 1, 0 };
+    const char *problem = command(c, KIND_EXT, EXT_MAC_INIT_CTRL, mac_on, sizeof(mac_on), 1);
+    if (problem)
+        return problem;
+    c->step = "describing the access point to the firmware";
+    wtbl_clear(c, WTBL_PEER);
+    problem = describe_peer(c, n, STA_STATE_NONE, 0, 1);
+    if (problem)
+        return problem;
+
+    c->step = "asking the firmware for the channel";
+    problem = stay_on_channel(c, n, CHANNEL_MS);
+    if (problem)
+        return problem;
+    c->step = "authenticating";
+    problem = ask(c, frame, wifi_auth_request(frame, c->mac, n->bssid), &c->join.auth_seen);
+    release_channel(c);
+    if (problem)
+        return problem;
+    if (!c->join.auth_seen)
+        return "the access point did not answer";
+    if (c->join.auth_code)
+        return wifi_refusal_text(c->join.auth_code);
+
+    c->step = "asking the firmware for the channel again";
+    problem = stay_on_channel(c, n, CHANNEL_MS);
+    if (problem)
+        return problem;
+    c->step = "associating";
+    uint32_t size = wifi_assoc_request(frame, c->mac, n, more, more_size);
+    if (!size)
+        return "association request too long";
+    problem = ask(c, frame, size, &c->join.assoc_seen);
+    if (problem)
+        return problem;
+    if (!c->join.assoc_seen)
+        return c->join.left ? wifi_leave_text(c->join.left_code)
+                            : "the access point did not answer";
+    if (c->join.assoc_code)
+        return wifi_refusal_text(c->join.assoc_code);
+
+    c->step = "declaring the network to the firmware";
+    problem = declare_network(c, n);
+    if (!problem)
+        problem = describe_peer(c, n, STA_STATE_ASSOC, c->join.number, 1);
+    if (!problem)
+        problem = describe_self(c, n);
+    if (problem)
+        return problem;
+    // La borne commence aussitôt l'échange des clés. Personne ne sait encore lui
+    // répondre (c'est la suite), mais on note si son premier message arrive : cela
+    // prouve que les données passent.
+    c->step = "waiting for the first key message";
+    problem = wait_flag(c, &c->join.key_seen, KEY_WAIT_MS);
+    release_channel(c);
+    return problem;
+}
+
+// De quoi comprendre, sur une photo, où l'association s'est arrêtée
+static void print_join(struct card *c)
+{
+    kprintf("  wifi: join: channel granted %d (status %d) in %d ms, token %d\n",
+            c->join.grant_channel, c->join.grant_status, c->join.grant_ms, c->join.token);
+    kprintf("  wifi: join: %u frames sent, %u reports (errors %x), %u freed\n",
+            c->join.sent, c->join.reports, c->join.errors, c->join.freed);
+    kprintf("  wifi: join: heard %u frames, %u from it (kinds %05x), %u key messages\n",
+            c->join.heard, c->join.from_ap, c->join.kinds, c->join.key_messages);
+    kprintf("  wifi: join: auth %d code %d, assoc %d code %d, left %d code %d\n",
+            c->join.auth_seen, c->join.auth_code, c->join.assoc_seen, c->join.assoc_code,
+            c->join.left, c->join.left_code);
+}
+
+// Quitte la borne, ou nettoie après une association ratée, puis éteint le MAC
+static void leave(void *card)
+{
+    struct card *c = card;
+    static uint8_t frame[WIFI_FRAME_MAX];
+    struct wifi_network n;
+    memset(&n, 0, sizeof(n));
+    memcpy(n.bssid, c->join.bssid, 6);
+    c->step = "leaving the access point";
+    if (c->join.joined && !c->join.left)    // la politesse : lui dire qu'on s'en va
+        send_frame(c, frame, wifi_leave_request(frame, c->mac, n.bssid));
+    c->join.joined = 0;
+    describe_peer(c, &n, STA_STATE_NONE, 0, 0);
+    declare_network(c, 0);
+    c->join.active = 0;
+    mac_off(c);
+}
+
+// S'associe à la borne `n`. `more` : les éléments à ajouter à la demande (la
+// protection voulue). Renvoie 0 et notre numéro chez elle, ou ce qui ne va pas.
+static const char *join(void *card, const struct wifi_network *n, const uint8_t *more,
+                        uint32_t more_size, uint16_t *number)
+{
+    struct card *c = card;
+    if (n->band == 6)
+        return "6 GHz networks are not handled yet";
+    uint8_t token = c->join.token;
+    memset(&c->join, 0, sizeof(c->join));
+    c->join.token = token;              // les numéros de demande ne se répètent pas
+    memcpy(c->join.bssid, n->bssid, 6);
+    c->join.band = n->band;
+    c->join.active = 1;
+    window_write(c, HOST_INT_ENA, INT_USED);
+    const char *problem = join_steps(c, n, more, more_size);
+    if (problem) {
+        const char *step = c->step;
+        kprintf("  wifi: join failed while %s: %s\n", step, problem);
+        print_join(c);
+        print_state(c);
+        leave(c);
+        return problem;
+    }
+    c->join.joined = 1;
+    *number = c->join.number;
+    return 0;
+}
+
+// Les chiffres de la dernière association, pour la commande wifi
+static void join_counts(void *card, struct wifi_info *info)
+{
+    struct card *c = card;
+    info->frames_sent = c->join.sent;
+    info->send_reports = c->join.reports;
+    info->send_errors = c->join.errors;
+    info->frames_heard = c->join.from_ap;
+    info->key_messages = c->join.key_messages;
+}
+
 static const char *read_image(struct firmware_file *file, struct mt7902_image *image,
                               const char *name, int ram)
 {
@@ -1633,8 +2161,8 @@ static const char *start_card(struct card *c, int try)
         if (already)
             kprintf("  wifi: patch already in the card, ");
         else
-            kprintf("  wifi: patch loaded in %lu ms (%d chunks), ", patch_ms, patch_chunks);
-        kprintf("firmware in %lu ms (%d chunks), ready after %lu ms\n", ram_ms,
+            kprintf("  wifi: patch %lu ms (%d chunks), ", patch_ms, patch_chunks);
+        kprintf("firmware %lu ms (%d chunks), ready after %lu ms\n", ram_ms,
                 c->chunks - patch_chunks, ready_ms);
     }
     print_noted(c);
@@ -1811,6 +2339,7 @@ int mt7902_init(void)
     if (fw_cfg_read("opt/denyx/wifitest", option, sizeof(option))) {
         firmware_test();
         scan_test();
+        wifi_test_device();             // pour make test-wifi-command
     }
     pci_scan(found);
     if (!card_found)
@@ -1830,8 +2359,15 @@ int mt7902_init(void)
         if (!problem) {
             kprintf("  wifi: FIRMWARE RUNNING\n");
             problem = search_networks(c);
-            if (!problem)
+            if (!problem) {
+                // La carte marche : les programmes peuvent s'en servir (SYS_WIFI)
+                struct wifi_device device = { .driver = "mt7902", .card = c, .scan = scan_again,
+                                              .join = join, .leave = leave,
+                                              .counts = join_counts };
+                memcpy(device.mac, c->mac, sizeof(device.mac));
+                wifi_register(&device);
                 return 1;
+            }
             stop(c);
         } else if (!started || try == START_TRIES) {
             kprintf("  wifi: NOT WORKING, %s\n", problem);

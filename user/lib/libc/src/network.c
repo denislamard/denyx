@@ -29,6 +29,7 @@ int accept(int fd, struct sockaddr *from, socklen_t *n) { return (int)CALL(SYS_A
 int getsockname(int fd, struct sockaddr *a, socklen_t *n) { return (int)CALL(SYS_SOCKET_NAME, fd, a, n); }
 int getpeername(int fd, struct sockaddr *a, socklen_t *n) { return (int)CALL(SYS_PEER_NAME, fd, a, n); }
 int network(int action, long index, struct interface_info *info) { return (int)CALL(SYS_NETWORK, action, index, info); }
+int wifi(int action, long number, void *data) { return (int)CALL(SYS_WIFI, action, number, data); }
 
 _Static_assert(sizeof(struct sockaddr_in) == sizeof(struct socket_address), "sockaddr_in");
 _Static_assert(AF_INET == FAMILY_INET && SOCK_STREAM == SOCKET_STREAM
