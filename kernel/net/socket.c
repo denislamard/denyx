@@ -187,8 +187,20 @@ static void info(struct node *n, struct file_info *i)
     i->mode = 0600;
 }
 
+// Pour SYS_POLL. Un message UDP part toujours tout de suite.
+static int node_poll(struct node *n)
+{
+    struct socket *s = of(n);
+    mutex_lock(&net_lock);
+    int state = s->type == SOCKET_STREAM ? tcp_poll(s)
+              : POLL_WRITE | (s->first || s->error || s->read_closed ? POLL_READ : 0);
+    mutex_unlock(&net_lock);
+    return state;
+}
+
 static const struct node_operations operations = {
     .read = node_read, .write = node_write, .release = release, .info = info,
+    .poll = node_poll,
 };
 
 // ── Les appels système ──

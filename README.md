@@ -70,6 +70,7 @@ Pour ajouter une brique : créer son dossier avec un `makefile` qui inclut
 | `make test-edit-file` | tape un texte dans `edit`, l'enregistre, puis Linux le relit |
 | `make test-less`, `make test-top` | cherche un mot dans `less`, suspend et reprend `top` |
 | `make test-img` | affiche un JPEG et un PNG avec `img`, puis retrouve les pixels dans l'écran de QEMU |
+| `make test-screenshot` | fait une capture avec `screenshot`, et la compare au pixel près à l'écran de QEMU |
 | `make test-consoles` | deux programmes à la fois, chacun sur sa console, avec Alt+F2 |
 | `make test-jobs` | suspend un programme avec Ctrl+Z, puis le reprend |
 | `make test-sudo` | lance une commande au nom de root avec `sudo`, mot de passe tapé au clavier |
@@ -79,6 +80,8 @@ Pour ajouter une brique : créer son dossier avec un `makefile` qui inclut
 | `make test-libc` | la libc : printf, strtol, qsort, sscanf, FILE, les dates... |
 | `make test-tcc` | compile dans denyx un programme, `libctest`, des programmes de `/bin`, le shell, puis tcc lui-même |
 | `make test-network` | DHCP, ping, UDP et TCP, en local et vers un petit serveur sur le PC |
+| `make test-ssh` | `poll`, puis `ssh` contre un serveur de test sur le PC : commandes, gros transferts, clés d'hôte de quatre sortes, serveurs fautifs refusés |
+| `make test-ssh-keys` | une session `ssh` tapée au clavier, avec un écran plein comme celui de vim, comparé au pixel près |
 | `make test-usb-network` | une carte réseau USB en ECM, comme un adaptateur vers Ethernet : ping, puis débranchée |
 | `make test-usb-network-rndis` | la même en RNDIS, comme un téléphone en partage de connexion |
 | `make test-usb-network-hub` | la même derrière un hub |
@@ -209,7 +212,9 @@ s'y affichent. Pour un shell de plus, ajouter `shell5 console5 /bin/login` dans
 Le texte est en UTF-8. La police a 930 caractères : les langues d'Europe, le grec, le
 cyrillique, les cadres et quelques symboles. `cat /etc/characters` en montre une
 partie, avec les 16 couleurs, le gras et le souligné. Un « ? » en négatif remplace un
-caractère absent. Les séquences ANSI comprises sont dans `kernel/console/console.h`.
+caractère absent. Les séquences ANSI comprises sont dans `kernel/console/console.h` :
+celles dont se servent les programmes de denyx, et celles qu'envoient à un terminal
+« xterm » les programmes d'une autre machine, vus à travers `ssh`.
 
 `img photo.png` affiche une image dans le terminal, en vrais pixels, dans un cadre qui
 porte son nom : PNG, JPEG, BMP ou GIF. Une image plus grande que l'écran est réduite, et
@@ -227,6 +232,27 @@ Pour une image à soi, `wget` va la chercher. Le décodage est celui de
 voir son `LISEZMOI.md`). Un programme dessine une image avec `console_image`, de
 `<denyx/system.h>` : `user/bin/img.c` montre comment.
 
+`screenshot` enregistre ce que montre l'écran dans une image PNG, texte et images
+compris :
+
+```
+screenshot                  # dans screenshot-20261223-103605.png (la date et l'heure)
+screenshot essai.png        # dans ce fichier
+screenshot -d 5 -q &        # dans 5 secondes : le temps de lancer top ou edit
+sudo screenshot -c 2        # la console 2, depuis une autre
+```
+
+L'image est celle de la console où la commande est lancée, même si une autre est
+affichée à ce moment-là. Voir celle d'un autre utilisateur est réservé à root. Le noyau
+ne relit pas l'écran, ce qui serait lent : il redessine en mémoire ce que la console
+contient, et le résultat est le même au pixel près. Un écran de texte de 1920×1080
+donne un fichier d'environ 60 Ko.
+
+Pour sortir l'image de denyx, le plus simple est le réseau. Sur un autre PC, `nc -l 9000
+> essai.png` attend l'image ; dans denyx, `screenshot - | nc 192.168.1.20 9000`
+l'envoie (l'adresse est celle de ce PC). Sinon, le fichier est sur la clé : Linux sait
+lire sa seconde partition.
+
 ### Les programmes
 
 Chacun affiche son mode d'emploi quand on se trompe, par exemple avec `tr` seul.
@@ -237,7 +263,7 @@ Chacun affiche son mode d'emploi quand on se trompe, par exemple avec `tr` seul.
 | Texte | `cat`, `head` et `tail` (`-n 5`, `tail -f` attend la suite), `grep` (`-i -v -n -c -r`), `sort` (`-n -r -u -k 2`), `uniq` (`-c`), `cut -d : -f 1`, `tr a-z A-Z`, `tee`, `wc`, `hexdump` |
 | Système | `date`, `uptime`, `free`, `uname`, `lspci` (les périphériques du PC, dont la carte réseau), `lsusb` (ce qui est branché en USB), `env`, `ps`, `kill`, `timeout 5 commande`, `sleep`, `sync`, `clear`, `reboot`, `poweroff` |
 
-| Images | `img photo.png` (PNG, JPEG, BMP, GIF), voir « L'écran et les consoles » |
+| Images | `img photo.png` (PNG, JPEG, BMP, GIF), `screenshot` (une capture de l'écran, en PNG), voir « L'écran et les consoles » |
 
 `/proc` et `/dev` ne sont sur aucun disque : le noyau fabrique leur contenu.
 
@@ -289,6 +315,7 @@ ou `ncm` ; s'il dit `not used`, la puce demande un pilote que denyx n'a pas. Il 
 | `host example.com` | l'adresse d'un nom (`/etc/hosts`, puis DNS) |
 | `wget https://example.com/` | télécharge en HTTP ou en HTTPS (`-O -` : à l'écran, `-O fichier`). Suit les pages déplacées |
 | `nc 10.0.2.2 8000`, `nc -l 5000` | envoie le clavier à un serveur et montre sa réponse, ou attend une connexion. `-u` : en UDP |
+| `ssh denis@192.168.1.20` | ouvre un shell sur une autre machine, par une connexion chiffrée. Voir « ssh » plus bas |
 
 Pour essayer `wget` sous QEMU, lancer sur le PC `python3 -m http.server 8000` dans un
 dossier, puis dans denyx `wget -O - http://10.0.2.2:8000/`.
@@ -304,6 +331,66 @@ le droit d'y envoyer de ping (`sysctl net.ipv4.ping_group_range`). `ping 10.0.2.
 `host` et `wget` marchent.
 
 `/proc/network`, `/proc/arp` et `/proc/sockets` montrent l'état du réseau.
+
+### ssh
+
+`ssh` ouvre un shell sur une autre machine, ou y lance une commande. Tout ce qui passe
+est chiffré, mot de passe compris.
+
+```
+ssh denis@192.168.1.20              # un shell ; exit ou Ctrl+D pour revenir
+ssh denis@192.168.1.20 ls -l /tmp   # une seule commande ; son code de retour est rendu
+ssh -p 2222 denis@serveur           # un autre port que 22
+ssh -t denis@serveur top            # -t : un terminal aussi pour une commande
+cat liste | ssh denis@serveur sort > triee      # dans des tubes, comme tout programme
+ssh -v denis@serveur                # -v : dit ce qui se passe, pour comprendre un refus
+```
+
+Sans nom avant le `@`, c'est celui du compte de denyx. La première fois, `ssh` montre
+l'empreinte de la clé de la machine et demande s'il faut continuer : c'est le moment de
+la comparer à celle que la machine annonce (`ssh-keygen -lf
+/etc/ssh/ssh_host_ed25519_key.pub`, tapé sur elle). Une fois acceptée, la clé est
+retenue dans `~/.ssh/known_hosts`, au même format qu'OpenSSH. Si elle change un jour,
+`ssh` refuse de se connecter et dit quelle ligne retirer : c'est soit une machine
+réinstallée, soit quelqu'un qui se fait passer pour elle.
+
+Dans une session, tout ce qu'on tape part à l'autre machine, Ctrl+C et Ctrl+Z compris.
+Pour couper une session qui ne répond plus : Entrée, puis `~` et `.`. Les programmes
+en plein écran de l'autre machine s'affichent comme dans un terminal « xterm » : vim,
+less, top, htop, nano, man et ollama ont été essayés. Le clavier de denyx n'a pas encore les
+touches F1 à F12 ni Inser, que certains demandent (htop se quitte avec `q`).
+
+Ce que `ssh` sait faire, et ce qui lui manque :
+
+| | |
+|---|---|
+| Entrer | par mot de passe, ou par les questions que pose le serveur. **Pas encore par clé** (`~/.ssh/id_ed25519`) : un serveur qui n'accepte que les clés est refusé, avec un message qui le dit |
+| Clé de la machine | Ed25519, ECDSA (P-256, P-384, P-521), RSA de 1024 à 4096 bits avec SHA-2. `ssh-rsa` avec SHA-1 est refusé |
+| Échange de clés | `curve25519-sha256`, `ecdh-sha2-nistp256`, avec la protection contre l'attaque Terrapin |
+| Chiffrement | `chacha20-poly1305@openssh.com`, `aes256-ctr`, `aes192-ctr`, `aes128-ctr` avec `hmac-sha2-256` ou `hmac-sha2-512` |
+| Pas fait | `scp` et `sftp`, les tunnels (`-L`, `-R`), `~/.ssh/config`, IPv6 |
+
+C'est un client écrit pour denyx (`user/bin/ssh/`, un fichier par couche du protocole,
+chacun avec son explication), et non OpenSSH ou Dropbear : ceux-ci attendent d'un
+système bien plus que denyx n'offre. Les calculs de chiffrement sont ceux de BearSSL,
+déjà là pour https. Deux manquaient et sont écrits ici, vérification de signature
+Ed25519 et sceau Poly1305 : ils donnent les réponses des exemples de leurs RFC, et les
+mêmes que la bibliothèque « cryptography » de Python sur 3000 cas tirés au hasard.
+
+Pour surveiller à la fois le clavier et le réseau, `ssh` a demandé un nouvel appel
+système, `poll` (`poll.h`), que tout programme peut utiliser.
+
+Les clés d'une connexion sont tirées de `/dev/random`. Le noyau y mêle le générateur du
+processeur (RDRAND) quand il existe, l'heure, et l'instant exact de chaque interruption :
+touche, paquet du réseau, battement d'horloge. `ssh -v` dit sur sa première ligne si le
+processeur a fourni sa part.
+
+`make test-ssh` éprouve `ssh` contre `qemu/ssh_server.py`, un serveur SSH écrit pour
+les tests avec une autre bibliothèque de chiffrement que denyx : si les deux se
+comprennent, c'est que chacun suit le protocole. Ce serveur ne lance aucun programme
+(il a ses propres commandes : `echo`, `cat`, `sum`...), ne répond qu'à QEMU, et son
+compte `test` / `not-a-secret` n'existe que chez lui. Ses clés d'hôte sont fabriquées
+dans `build/` au premier essai : le projet ne contient aucune clé privée.
 
 ### Les services
 

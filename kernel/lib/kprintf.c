@@ -207,6 +207,16 @@ int kprint_image(int console, uint32_t *pixels, uint32_t width, uint32_t height)
     return error;
 }
 
+int kprint_capture(int console, uint32_t *pixels)
+{
+    // Verrou fermé, pour que personne n'écrive pendant le dessin : l'image serait faite
+    // de deux moments différents
+    uint64_t flags = spin_lock(&lock);
+    int error = console_capture(console, pixels);
+    spin_unlock(&lock, flags);
+    return error;
+}
+
 void kprintf(const char *format, ...)
 {
     // Pendant un plantage, on est seul, et le verrou a pu rester fermé

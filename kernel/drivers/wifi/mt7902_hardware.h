@@ -487,6 +487,7 @@ struct debug_message {
 #define TXD0_FORMAT_FRAME       (0u << 23)      // MT_TX_TYPE_CT
 #define TXD0_QUEUE(q)           ((uint32_t)(q) << 25)
 #define QUEUE_MANAGEMENT        0x10            // MT_LMAC_ALTX0 : passe devant les données
+#define QUEUE_DATA              0x01            // MT_LMAC_AC01 : les données ordinaires
 #define TXD1_WLAN_INDEX(i)      ((uint32_t)(i) & 0x3FF)     // la case du destinataire
 #define TXD1_HEADER_80211       (2u << 16)      // MT_HDR_FORMAT_802_11
 #define TXD1_HEADER_WORDS(n)    ((uint32_t)(n) << 11)       // taille de l'en-tête, par 2 octets
@@ -496,6 +497,7 @@ struct debug_message {
 #define TXD2_FIX_RATE           (1u << 31)      // le débit est dans txd[6], pas au choix de la carte
 #define TXD3_REMAINING_TRIES(n) ((uint32_t)(n) << 11)
 #define TXD3_BA_DISABLE         (1u << 28)
+#define TXD3_PROTECT_FRAME      (1u << 1)       // à chiffrer, avec la clé du destinataire
 #define TXD5_PID(p)             ((uint32_t)(p) & 0xFF)      // numéro rendu dans le compte rendu
 #define TXD5_STATUS_TO_HOST     (1u << 10)      // on veut un compte rendu d'émission
 #define TXD6_FIXED_BW           (1u << 2)
@@ -521,7 +523,17 @@ _Static_assert(sizeof(struct frame_pointers) == 32, "mt7902: frame pointers");
 // Ce que la carte rend après une émission, par les anneaux de réception
 #define RXD0_TYPE_TX_STATUS     0               // PKT_TYPE_TXS : émise ou non, acquittée ou non
 #define RXD0_TYPE_TX_FREE       6               // PKT_TYPE_TXRX_NOTIFY : des jetons sont libres
+// Dans ce message : deux mots d'en-tête, puis un mot par jeton rendu
+#define TX_FREE_COUNT(word0)    ((word0) >> 16 & 0x3FF)
+#define TX_FREE_PAIR            (1u << 31)      // pas un jeton : la station des suivants
+#define TX_FREE_TOKEN(v)        ((v) >> 16 & 0x7FFF)
 #define TXS0_ERRORS(v)          ((v) >> 16 & 7) // bit 0 : pas d'acquittement, 1 : RTS, 2 : file
+
+// Dans le descripteur d'une trame reçue : la carte l'a-t-elle déchiffrée ?
+#define RXD1_SEC_MODE(v)        ((v) >> 16 & 0x1F)      // 0 : elle n'a rien déchiffré
+#define RXD1_CIPHER_MISMATCH    (1u << 23)
+#define RXD1_CIPHER_LENGTH      (1u << 24)
+#define RXD1_ICV_ERROR          (1u << 25)      // la vérification du chiffrement a échoué
 
 // ── S'associer ──
 #define UNI_STA_REC_UPDATE      0x03            // décrire une station (ici : la borne)
@@ -570,6 +582,8 @@ struct sta_header {
 #define STA_REC_RA              1
 #define STA_REC_STATE           7
 #define STA_REC_WTBL            13
+#define STA_REC_KEY_V2          17
+#define CIPHER_AES_CCMP         5               // MCU_CIPHER_AES_CCMP : le chiffrement de WPA2
 #define STA_REC_PHY             0x15
 #define CONNECTION_INFRA_STA    0x10001         // nous, face à une borne
 #define CONNECTION_INFRA_AP     0x10002         // la borne
@@ -577,6 +591,19 @@ struct sta_header {
 #define CONN_STATE_PORT_SECURE  2
 #define STA_STATE_NONE          0
 #define STA_STATE_ASSOC         2
+
+// Une clé à ranger dans la case d'une station (struct sta_rec_sec). Il y a de la
+// place pour deux clés ; la taille annoncée ne compte que celles qui servent.
+struct sta_key {
+    uint16_t tag, length;
+    uint8_t add;                    // 0 : ajouter (SET_KEY), 1 : retirer
+    uint8_t ciphers, reserved[2];
+    struct {
+        uint8_t cipher, size, key_index, key_size;
+        uint8_t key[32];
+    } key[2];
+} __attribute__((packed));
+_Static_assert(sizeof(struct sta_key) == 80, "mt7902: sta key");
 
 struct sta_basic {
     uint16_t tag, length;

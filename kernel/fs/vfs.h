@@ -56,6 +56,10 @@ struct node_operations {
     void (*info)(struct node *n, struct file_info *info);   // complète vfs_node_info
     int (*change)(struct node *n, const struct file_info *info, int what);  // CHANGE_...
     int (*disk_info)(struct node *n, struct disk_info *info);
+    // Ce qu'on peut en faire tout de suite, sans attendre d'événement : POLL_... Ceux
+    // qui changent cette réponse appellent poll_notify (fs/poll.h). Absente : un fichier
+    // ordinaire, qu'on peut toujours lire et écrire.
+    int (*poll)(struct node *n);
     void (*release)(struct node *n);                // plus personne ne s'en sert
 };
 

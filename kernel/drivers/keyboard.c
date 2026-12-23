@@ -2,6 +2,7 @@
 #include "drivers/keyboard.h"
 #include "console/console.h"
 #include "drivers/keymap.h"
+#include "fs/poll.h"
 #include "lib/kprintf.h"
 #include "proc/process.h"
 #include "sched/scheduler.h"
@@ -70,6 +71,8 @@ void keyboard_add_codes(const uint8_t *codes, int count)
         if (t->first != t->last)
             wake_one(&t->waiting);
         spin_unlock(&lock, flags);
+        if (n)
+            poll_notify();              // pour qui surveille le clavier avec SYS_POLL
     }
 }
 
@@ -122,4 +125,5 @@ void keyboard_wake_readers(void)
     for (int i = 0; i < CONSOLE_COUNT; i++)
         wake_all(&typed[i].waiting);
     spin_unlock(&lock, flags);
+    poll_notify();
 }

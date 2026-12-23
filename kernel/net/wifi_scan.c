@@ -436,8 +436,9 @@ int wifi_scan_test(void)
     ok &= same_text(text, "WPA2/WPA3");
     wifi_security_text(0, text, sizeof(text));
     ok &= same_text(text, "open");
-    if (!wifi_join_test()) {            // les trames de l'association (net/wifi_join.c)
-        kprintf("  wifi: join frames test FAILED\n");
+    // Les trames de l'association (net/wifi_join.c) et des données (net/wifi_data.c)
+    if (!wifi_join_test() || !wifi_data_test()) {
+        kprintf("  wifi: join or data frames test FAILED\n");
         ok = 0;
     }
     return ok;

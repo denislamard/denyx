@@ -5,6 +5,7 @@
 // lecteur reçoit 0 : la fin. C'est pourquoi chacun doit fermer ce qui ne lui sert
 // pas.
 #include "proc/pipe.h"
+#include "fs/poll.h"
 #include "lib/memory.h"
 #include "mm/heap.h"
 
@@ -38,6 +39,7 @@ static int64_t read(struct node *n, void *buffer, uint64_t offset, uint64_t coun
     }
     wake_all(&p->can_write);
     spin_unlock(&p->lock, flags);
+    poll_notify();
     return error ? error : (int64_t)done;
 }
 
@@ -58,6 +60,9 @@ static int64_t write(struct node *n, const void *buffer, uint64_t offset, uint64
             for (; done < count && p->count < SIZE; done++, p->count++)
                 p->data[(p->first + p->count) % SIZE] = in[done];
             wake_all(&p->can_read);
+            // Ici et pas à la fin : si le tube est plein, on va dormir au tour suivant,
+            // et celui qui attend avec poll de quoi lire ne serait jamais prévenu
+            poll_notify();
         }
     }
     spin_unlock(&p->lock, flags);
@@ -73,15 +78,29 @@ static void release(struct node *n)
     wake_all(&p->can_read);             // l'autre bout doit l'apprendre
     wake_all(&p->can_write);
     spin_unlock(&p->lock, flags);
+    poll_notify();
     if (last)
         kfree(p);
+}
+
+// Pour SYS_POLL. Un tube dont l'autre bout est fermé ne fait plus attendre : lire
+// donne la fin, écrire échoue.
+static int poll(struct node *n)
+{
+    struct pipe *p = n->data;
+    int writer = n == &p->ends[WRITER];
+    uint64_t flags = spin_lock(&p->lock);
+    int state = writer ? (p->open[READER] ? (p->count < SIZE ? POLL_WRITE : 0) : POLL_ERROR)
+                       : (p->count ? POLL_READ : 0) | (p->open[WRITER] ? 0 : POLL_HANGUP);
+    spin_unlock(&p->lock, flags);
+    return state;
 }
 
 int pipe_open(struct file_table *t, int fds[2])
 {
     static const struct node_operations
-        read_operations = { .read = read, .release = release },
-        write_operations = { .write = write, .release = release };
+        read_operations = { .read = read, .release = release, .poll = poll },
+        write_operations = { .write = write, .release = release, .poll = poll };
     struct pipe *p = kmalloc(sizeof(*p));
     if (!p)
         return ERROR_NO_MEMORY;

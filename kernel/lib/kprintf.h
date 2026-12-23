@@ -29,6 +29,9 @@ void kprint_show_console(int console);
 // Si elle est acceptée (0), ses pixels, venus de kmalloc, ne sont plus à nous.
 int kprint_image(int console, uint32_t *pixels, uint32_t width, uint32_t height);
 
+// Copie dans `pixels` ce que montre cette console : voir console_capture
+int kprint_capture(int console, uint32_t *pixels);
+
 // Erreur dont on ne peut pas se remettre : message en rouge, puis arrêt
 __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *format, ...);
 

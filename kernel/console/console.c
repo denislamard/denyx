@@ -14,7 +14,7 @@
 #define MAX_COLUMNS 320     // 2559 pixels, la plus grande largeur sans grossir
 #define MAX_ROWS    200
 #define MIN_COLUMNS 160
-#define MAX_NUMBERS 8       // dans une séquence
+#define MAX_NUMBERS 16      // dans une séquence
 #define MAX_IMAGES  32
 #define IMAGE_SCREENS 4     // les images gardées ne dépassent pas, ensemble, 4 écrans
 
@@ -35,12 +35,28 @@ struct console {
     int second;                         // le second est en service
     uint32_t col, row, first_col, first_row, saved_col, saved_row;
     uint8_t text, paper, style, reversed;
+    // Ce que demandent les programmes en plein écran (vim, less, top), ici ou à travers
+    // ssh. Tout à zéro, c'est l'état normal.
+    uint32_t top, bottom;               // seules les lignes top à bottom - 1 défilent ;
+                                        // bottom 0 : tout l'écran
+    uint8_t insert;                     // écrire pousse la fin de la ligne vers la droite
+    uint8_t no_wrap;                    // au bord droit, rester sur la dernière colonne
+    uint8_t frames[2], shifted;         // deux jeux de caractères, G0 et G1 : 1 = les
+                                        // lettres deviennent des morceaux de cadre ;
+                                        // shifted : G1 est en service
+    // ESC 7 retient aussi l'allure du texte, que ESC 8 rétablit avec la position
+    uint8_t saved_text, saved_paper, saved_style, saved_reversed, saved_frames[2], saved_shifted;
+    uint32_t last;                      // le dernier caractère écrit, pour le répéter
     int cursor_wanted;
     uint32_t drawn_cursor;              // la ligne où il a été dessiné
-    // Une séquence en cours de lecture
-    enum { TEXT, ESCAPE, NUMBERS, IGNORED } state;
+    // Une séquence en cours de lecture. CHARSET : après « ESC ( », il reste un octet.
+    // STRING : un texte qui n'est pas pour l'écran (le titre d'une fenêtre), jusqu'à sa fin.
+    enum { TEXT, ESCAPE, NUMBERS, IGNORED, CHARSET, STRING, STRING_ESCAPE } state;
     uint32_t numbers[MAX_NUMBERS];
-    int index, private;
+    int index;
+    char private;                       // « ? », « > », « < » ou « = » après « ESC [ », sinon 0
+    char between;                       // un signe juste avant la lettre (« ESC [ ! p »)
+    uint32_t string_length;
     // Un caractère en cours de lecture
     uint32_t unicode, smallest;
     int remaining;                      // octets encore attendus
@@ -76,6 +92,7 @@ static uint32_t dirty_first = MAX_ROWS, dirty_last;         // lignes à compare
 
 static uint8_t *screen;             // 0 = pas d'écran
 static uint32_t pitch;              // octets entre deux lignes de pixels
+static uint32_t screen_width, screen_height;    // en pixels
 static uint32_t scale;              // 1 pixel de la police = scale² à l'écran
 static uint32_t columns, rows;
 static struct cell blank;
@@ -114,16 +131,16 @@ static volatile uint32_t *draw_image_line(volatile uint32_t *pixel, const struct
 }
 
 // Des cases qui se suivent, une ligne de pixels après l'autre : l'écran reçoit les
-// pixels dans l'ordre, ce que le processeur sait regrouper
-static void draw_cells(uint32_t l, uint32_t from, uint32_t to)
+// pixels dans l'ordre, ce que le processeur sait regrouper. `line` est l'adresse du
+// premier pixel de la première case, et `line_pitch` le nombre d'octets jusqu'à la ligne
+// de pixels suivante : dans l'écran, ou dans la mémoire d'une capture.
+static void draw_cells_at(const struct cell *cells, uint32_t count, uint8_t *line,
+                          uint32_t line_pitch)
 {
-    const struct cell *cells = shown + l * columns;
-    uint8_t *line = screen + (uint64_t)l * GLYPH_H * scale * pitch + from * GLYPH_W * scale * 4;
-    for (uint32_t y = 0; y < GLYPH_H * scale; y++, line += pitch) {
+    for (uint32_t y = 0; y < GLYPH_H * scale; y++, line += line_pitch) {
         volatile uint32_t *pixel = (volatile uint32_t *)line;
         uint32_t font_line = y / scale;
-        for (uint32_t c = from; c < to; c++) {
-            const struct cell *b = &cells[c];
+        for (const struct cell *b = cells; b < cells + count; b++) {
             if (b->style & IMAGE) {
                 pixel = draw_image_line(pixel, b, y);
                 continue;
@@ -138,6 +155,13 @@ static void draw_cells(uint32_t l, uint32_t from, uint32_t to)
                     *pixel++ = bits >> x & 1 ? ink : paper;
         }
     }
+}
+
+// Les cases `from` à `to` de la ligne l, telles que `shown` les décrit, vers l'écran
+static void draw_cells(uint32_t l, uint32_t from, uint32_t to)
+{
+    uint8_t *line = screen + (uint64_t)l * GLYPH_H * scale * pitch + from * GLYPH_W * scale * 4;
+    draw_cells_at(shown + l * columns + from, to - from, line, pitch);
 }
 
 static int same(struct cell a, struct cell b)
@@ -251,6 +275,8 @@ void console_init(const struct boot_info *bi)
     clear(shown);
 
     screen = (uint8_t *)bi->screen;
+    screen_width = bi->width;
+    screen_height = bi->height;
     for (uint32_t y = 0; y < bi->height; y++) {
         volatile uint32_t *line = (volatile uint32_t *)(screen + (uint64_t)y * pitch);
         for (uint32_t x = 0; x < bi->width; x++)
@@ -289,6 +315,14 @@ void console_set_color(enum color c)
     struct console *k = &consoles[console_current()];
     reset(k);
     k->text = (uint8_t)c;
+    // C'est le noyau qui parle, peut-être pour annoncer un plantage : son message doit
+    // se lire, même si un programme a laissé la console au milieu d'une séquence, dans
+    // une zone réduite ou en morceaux de cadre
+    k->state = TEXT;
+    k->remaining = 0;
+    k->top = k->bottom = 0;
+    k->insert = k->no_wrap = 0;
+    k->frames[0] = k->frames[1] = k->shifted = 0;
 }
 
 void console_size(uint32_t *c, uint32_t *l, uint32_t *e)
@@ -317,27 +351,109 @@ static struct cell new_cell(const struct console *k, uint16_t glyph)
     return (struct cell){ glyph, (uint8_t)(text | paper << 4), k->style };
 }
 
+// Une case vide, avec le fond actuel, comme les autres terminaux
+static struct cell empty_cell(const struct console *k)
+{
+    return (struct cell){ blank.glyph, (uint8_t)(WHITE | k->paper << 4), 0 };
+}
+
 static void erase(struct console *k, uint32_t l, uint32_t from, uint32_t to)
 {
-    // Avec le fond actuel, comme les autres terminaux
-    struct cell empty = { blank.glyph, (uint8_t)(WHITE | k->paper << 4), 0 };
+    struct cell empty = empty_cell(k);
     for (uint32_t c = from; c < to; c++)
         k->cells[l * columns + c] = empty;
     mark(k, l, l);
 }
 
+// Déplace des cases qui peuvent se chevaucher : on commence par le bout qui ne sera
+// pas écrasé
+static void move_cells(struct cell *to, const struct cell *from, uint32_t count)
+{
+    if (to < from)
+        for (uint32_t i = 0; i < count; i++)
+            to[i] = from[i];
+    else
+        for (uint32_t i = count; i-- > 0;)
+            to[i] = from[i];
+}
+
+// La zone qui défile : tout l'écran, sauf si un programme l'a réduite (ESC [ haut ; bas r).
+// vim garde ainsi sa ligne d'état en bas pendant que le texte défile au-dessus.
+static void region(const struct console *k, uint32_t *top, uint32_t *bottom)
+{
+    *bottom = k->bottom > 0 && k->bottom <= rows ? k->bottom : rows;
+    *top = k->top < *bottom ? k->top : 0;
+}
+
+// Les lignes first à last - 1 montent de n : celles du haut disparaissent, et n lignes
+// vides arrivent en bas
+static void scroll_up(struct console *k, uint32_t first, uint32_t last, uint32_t n,
+                      struct cell empty)
+{
+    if (first >= last)
+        return;
+    if (n > last - first)
+        n = last - first;
+    move_cells(k->cells + first * columns, k->cells + (first + n) * columns,
+               (last - first - n) * columns);
+    for (uint32_t i = (last - n) * columns; i < last * columns; i++)
+        k->cells[i] = empty;
+    mark(k, first, last - 1);
+}
+
+// L'inverse : elles descendent, et les lignes vides arrivent en haut
+static void scroll_down(struct console *k, uint32_t first, uint32_t last, uint32_t n,
+                        struct cell empty)
+{
+    if (first >= last)
+        return;
+    if (n > last - first)
+        n = last - first;
+    move_cells(k->cells + (first + n) * columns, k->cells + first * columns,
+               (last - first - n) * columns);
+    for (uint32_t i = first * columns; i < (first + n) * columns; i++)
+        k->cells[i] = empty;
+    mark(k, first, last - 1);
+}
+
+// Descendre d'une ligne, sans changer de colonne. Sur la dernière ligne de la zone,
+// c'est la zone qui défile. Plus bas qu'elle, on s'arrête au bord de l'écran.
+static void line_feed(struct console *k, struct cell empty)
+{
+    uint32_t top, bottom;
+    region(k, &top, &bottom);
+    if (k->row + 1 == bottom)
+        scroll_up(k, top, bottom, 1, empty);
+    else if (k->row + 1 < rows)
+        k->row++;
+}
+
+// Monter d'une ligne ; sur la première de la zone, elle défile vers le bas
+static void reverse_line_feed(struct console *k)
+{
+    uint32_t top, bottom;
+    region(k, &top, &bottom);
+    if (k->row == top)
+        scroll_down(k, top, bottom, 1, empty_cell(k));
+    else if (k->row > 0)
+        k->row--;
+}
+
+// \n : pour les programmes de denyx, c'est aussi le retour en début de ligne
 static void newline(struct console *k)
 {
     k->col = 0;
-    if (++k->row < rows)
-        return;
-    k->row = rows - 1;
-    for (uint32_t l = 0; l + 1 < rows; l++)
-        memcpy(k->cells + l * columns, k->cells + (l + 1) * columns, columns * sizeof(struct cell));
-    for (uint32_t c = 0; c < columns; c++)
-        k->cells[k->row * columns + c] = blank;
-    mark(k, 0, rows - 1);
+    line_feed(k, blank);
 }
+
+// Le jeu de caractères « cadres » des terminaux VT100 : après ESC ( 0, les lettres de
+// « ` » à « ~ » dessinent des coins et des traits. « lqqk » donne ┌──┐. Les programmes
+// qui dessinent des cadres avec un terminal xterm s'en servent encore.
+static const uint16_t frame_characters[] = {
+    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1, 0x2424, 0x240B,     // ` a-i
+    0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA, 0x23BB, 0x2500, 0x23BC, 0x23BD,     // j-s
+    0x251C, 0x2524, 0x2534, 0x252C, 0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7,  // t-~
+};
 
 static void put_char(struct console *k, uint32_t unicode)
 {
@@ -354,17 +470,35 @@ static void put_char(struct console *k, uint32_t unicode)
         else if (k->row > 0)
             k->row--, k->col = columns - 1;
         return;
-    case '\t':
-        do
-            put_char(k, ' ');
-        while (k->col % 8);
+    case '\t': {                        // à la prochaine colonne multiple de 8, sans rien effacer
+        uint32_t here = k->col < columns ? k->col : columns - 1;
+        k->col = (here | 7) + 1 < columns ? (here | 7) + 1 : columns - 1;
         return;
     }
+    case 11: case 12:                   // deux vieilles façons de passer à la ligne
+        newline(k);
+        return;
+    case 14: case 15:                   // passer au jeu de caractères G1, revenir à G0
+        k->shifted = unicode == 14;
+        return;
+    }
+    if (unicode < ' ' || unicode == 127)        // la sonnerie et les autres : rien à montrer
+        return;
     // On ne passe à la ligne qu'au caractère suivant : une ligne pleine suivie
     // de \n ne laisse pas de ligne vide
-    if (k->col == columns)
-        newline(k);
-    k->cells[k->row * columns + k->col++] = new_cell(k, font_glyph(unicode));
+    if (k->col == columns) {
+        if (k->no_wrap)
+            k->col = columns - 1;
+        else
+            newline(k);
+    }
+    k->last = unicode;
+    if (k->frames[k->shifted] && unicode >= '_' && unicode <= '~')
+        unicode = unicode == '_' ? ' ' : frame_characters[unicode - '`'];
+    struct cell *line = k->cells + k->row * columns;
+    if (k->insert)
+        move_cells(line + k->col + 1, line + k->col, columns - 1 - k->col);
+    line[k->col++] = new_cell(k, font_glyph(unicode));
     mark(k, k->row, k->row);
 }
 
@@ -478,7 +612,74 @@ int console_put_image(int console, uint32_t *pixels, uint32_t width, uint32_t he
     return 0;
 }
 
+// ── La capture d'écran ──
+
+void console_screen_size(uint32_t *width, uint32_t *height)
+{
+    *width = screen ? screen_width : 0;
+    *height = screen ? screen_height : 0;
+}
+
+int console_capture(int console, uint32_t *pixels)
+{
+    struct console *k = &consoles[console];
+    if (!screen || !k->cells)
+        return ERROR_NO_DEVICE;
+    // Les cases ne vont pas toujours jusqu'aux bords : ce qui reste est noir, comme
+    // console_init l'a laissé à l'écran
+    uint64_t count = (uint64_t)screen_width * screen_height;
+    memset(pixels, 0, count * 4);
+
+    uint32_t line_pitch = screen_width * 4;
+    uint32_t cursor_col = k->col < columns ? k->col : columns - 1;
+    for (uint32_t l = 0; l < rows; l++) {
+        uint8_t *line = (uint8_t *)pixels + (uint64_t)l * GLYPH_H * scale * line_pitch;
+        draw_cells_at(k->cells + l * columns, columns, line, line_pitch);
+        // Le curseur n'est pas dans les cases : console_draw l'ajoute, nous aussi
+        if (k->cursor_wanted && l == k->row) {
+            struct cell under = k->cells[l * columns + cursor_col];
+            under.style |= CURSOR;
+            draw_cells_at(&under, 1, line + cursor_col * GLYPH_W * scale * 4, line_pitch);
+        }
+    }
+    // Les couleurs sont dans l'ordre de l'écran : remettre le rouge en premier
+    for (uint64_t p = 0; swap_red_blue && p < count; p++)
+        pixels[p] = (pixels[p] & 0xFF) << 16 | (pixels[p] & 0xFF00) | (pixels[p] >> 16 & 0xFF);
+    return 0;
+}
+
 // ── Les séquences ──
+// Celle de nos 16 couleurs qui ressemble le plus à ce mélange de rouge, vert et bleu
+static uint8_t nearest_color(uint32_t r, uint32_t g, uint32_t b)
+{
+    uint8_t best = 0;
+    uint32_t best_distance = UINT32_MAX;
+    for (uint8_t i = 0; i < 16; i++) {
+        int32_t dr = (int32_t)(rgb[i] >> 16) - (int32_t)(r & 255),
+                dg = (int32_t)(rgb[i] >> 8 & 255) - (int32_t)(g & 255),
+                db = (int32_t)(rgb[i] & 255) - (int32_t)(b & 255);
+        uint32_t distance = (uint32_t)(dr * dr + dg * dg + db * db);
+        if (distance < best_distance) {
+            best = i;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+// Les 256 couleurs des terminaux : nos 16, puis un cube de 6 × 6 × 6 mélanges, puis 24 gris
+static uint8_t color_of_256(uint32_t n)
+{
+    static const uint8_t levels[6] = { 0, 95, 135, 175, 215, 255 };
+    if (n < 16)
+        return (uint8_t)n;
+    if (n < 232)
+        return nearest_color(levels[(n - 16) / 36], levels[(n - 16) / 6 % 6], levels[(n - 16) % 6]);
+    if (n < 256)
+        return nearest_color(8 + (n - 232) * 10, 8 + (n - 232) * 10, 8 + (n - 232) * 10);
+    return WHITE;
+}
+
 static void set_style(struct console *k)
 {
     for (int i = 0; i <= k->index; i++) {
@@ -509,8 +710,23 @@ static void set_style(struct console *k)
             k->text = (uint8_t)(n - 90 + 8);
         else if (n >= 100 && n <= 107)
             k->paper = (uint8_t)(n - 100 + 8);
-        else if (n == 38 || n == 48)    // 256 couleurs ou plus : nous ne les avons pas
-            i += i < k->index && k->numbers[i + 1] == 5 ? 2 : 4;
+        else if (n == 38 || n == 48) {
+            // 38;5;n : une couleur parmi 256. 38;2;r;v;b : n'importe laquelle. Nous
+            // n'en avons que 16 : on prend la plus proche.
+            uint8_t color = n == 38 ? k->text : k->paper;
+            if (i + 2 <= k->index && k->numbers[i + 1] == 5) {
+                color = color_of_256(k->numbers[i + 2]);
+                i += 2;
+            } else if (i + 4 <= k->index && k->numbers[i + 1] == 2) {
+                color = nearest_color(k->numbers[i + 2], k->numbers[i + 3], k->numbers[i + 4]);
+                i += 4;
+            } else
+                i = k->index;           // incomplète : ne pas prendre la suite pour autre chose
+            if (n == 38)
+                k->text = color;
+            else
+                k->paper = color;
+        }
     }
 }
 
@@ -538,25 +754,165 @@ static uint32_t limit(uint32_t n, uint32_t count)       // de 1 à count, vers 0
     return (n < 1 ? 1 : n < count ? n : count) - 1;
 }
 
+// ESC 7 et ESC 8 : retenir où on en est, allure du texte comprise, puis y revenir
+static void save_cursor(struct console *k)
+{
+    k->saved_col = k->col;
+    k->saved_row = k->row;
+    k->saved_text = k->text;
+    k->saved_paper = k->paper;
+    k->saved_style = k->style;
+    k->saved_reversed = k->reversed;
+    k->saved_frames[0] = k->frames[0];
+    k->saved_frames[1] = k->frames[1];
+    k->saved_shifted = k->shifted;
+}
+
+static void restore_cursor(struct console *k)
+{
+    k->col = k->saved_col;
+    k->row = k->saved_row < rows ? k->saved_row : rows - 1;
+    k->text = k->saved_text;
+    k->paper = k->saved_paper;
+    k->style = k->saved_style;
+    k->reversed = k->saved_reversed;
+    k->frames[0] = k->saved_frames[0];
+    k->frames[1] = k->saved_frames[1];
+    k->shifted = k->saved_shifted;
+}
+
+// Défaire les réglages d'un programme en plein écran, sans toucher à ce qui est
+// affiché ni à la position : ESC [ ! p. Un programme qui s'arrête mal en laisse derrière
+// lui, et le suivant écrirait dans une zone réduite, ou en morceaux de cadre.
+static void reset_modes(struct console *k)
+{
+    k->top = k->bottom = 0;
+    k->insert = k->no_wrap = 0;
+    k->frames[0] = k->frames[1] = k->shifted = 0;
+    k->cursor_wanted = 1;
+    reset(k);
+    save_cursor(k);
+}
+
+// ESC [ ? nombres h ou l : des réglages propres aux terminaux VT et xterm. Ceux qui
+// n'ont pas de sens ici (la souris, le clignotement...) sont lus et laissés de côté.
+static void set_private_modes(struct console *k, int on)
+{
+    for (int i = 0; i <= k->index; i++)
+        switch (k->numbers[i]) {
+        case 7: k->no_wrap = !on; break;
+        case 25: k->cursor_wanted = on; break;
+        case 47: case 1047: case 1049: use_second_screen(k, on); break;
+        case 1048:
+            if (on)
+                save_cursor(k);
+            else
+                restore_cursor(k);
+            break;
+        }
+}
+
 static void run_sequence(struct console *k, char letter)
 {
     uint32_t first = k->numbers[0], n = first ? first : 1;
     uint32_t here = k->col < columns ? k->col : columns - 1;
-    if (k->private) {
-        int on = letter == 'h';
-        if (first == 25 && (on || letter == 'l'))
-            k->cursor_wanted = on;
-        if (first == 1049 && (on || letter == 'l'))
-            use_second_screen(k, on);
+    uint32_t top, bottom;
+    region(k, &top, &bottom);
+    struct cell *line = k->cells + k->row * columns;
+    if (k->private == '?' && !k->between && (letter == 'h' || letter == 'l')) {
+        set_private_modes(k, letter == 'h');
         return;
     }
+    if (k->between == '!' && letter == 'p' && !k->private) {
+        reset_modes(k);
+        return;
+    }
+    // Le reste des séquences marquées (« ESC [ > c », « ESC [ ? 1 $ p », « ESC [ 2 SP q »)
+    // pose des questions ou règle des détails d'un vrai xterm : rien à faire ici
+    if (k->private || k->between)
+        return;
     switch (letter) {
-    case 'A': k->row -= n < k->row ? n : k->row; break;
-    case 'B': k->row = n < rows - 1 - k->row ? k->row + n : rows - 1; break;
-    case 'C': k->col = n < columns - 1 - here ? here + n : columns - 1; break;
+    // Monter et descendre s'arrêtent aux bords de la zone qui défile, quand on y est
+    case 'A': {
+        uint32_t stop = k->row >= top ? top : 0;
+        k->row = k->row - stop > n ? k->row - n : stop;
+        break;
+    }
+    case 'B': case 'e': {
+        uint32_t stop = k->row < bottom ? bottom - 1 : rows - 1;
+        k->row = stop - k->row > n ? k->row + n : stop;
+        break;
+    }
+    case 'C': case 'a': k->col = n < columns - 1 - here ? here + n : columns - 1; break;
     case 'D': k->col = here - (n < here ? n : here); break;
-    case 'G': k->col = limit(n, columns); break;
+    case 'E': case 'F': {               // n lignes plus bas ou plus haut, en début de ligne
+        uint32_t stop = letter == 'E' ? (k->row < bottom ? bottom - 1 : rows - 1)
+                                      : (k->row >= top ? top : 0);
+        if (letter == 'E')
+            k->row = stop - k->row > n ? k->row + n : stop;
+        else
+            k->row = k->row - stop > n ? k->row - n : stop;
+        k->col = 0;
+        break;
+    }
+    case 'G': case '`': k->col = limit(n, columns); break;
     case 'd': k->row = limit(n, rows); break;
+    case 'I':                           // n tabulations en avant, ou en arrière (Z)
+        for (; n && here < columns - 1; n--)
+            here = (here | 7) + 1 < columns ? (here | 7) + 1 : columns - 1;
+        k->col = here;
+        break;
+    case 'Z':
+        for (; n && here > 0; n--)
+            here = (here - 1) & ~7u;
+        k->col = here;
+        break;
+    case '@':                           // n cases vides ici : la fin de la ligne recule
+        if (n > columns - here)
+            n = columns - here;
+        move_cells(line + here + n, line + here, columns - here - n);
+        erase(k, k->row, here, here + n);
+        break;
+    case 'P':                           // n cases supprimées : la fin de la ligne avance
+        if (n > columns - here)
+            n = columns - here;
+        move_cells(line + here, line + here + n, columns - here - n);
+        erase(k, k->row, columns - n, columns);
+        break;
+    case 'X':                           // n cases effacées, sans rien déplacer
+        erase(k, k->row, here, n < columns - here ? here + n : columns);
+        break;
+    case 'L': case 'M':                 // n lignes insérées ici, ou supprimées (M) : le
+        if (k->row >= top && k->row < bottom) {     // bas de la zone descend ou remonte
+            if (letter == 'L')
+                scroll_down(k, k->row, bottom, n, empty_cell(k));
+            else
+                scroll_up(k, k->row, bottom, n, empty_cell(k));
+            k->col = 0;
+        }
+        break;
+    case 'S': scroll_up(k, top, bottom, n, empty_cell(k)); break;       // la zone défile de n lignes
+    case 'T': scroll_down(k, top, bottom, n, empty_cell(k)); break;
+    case 'b':                           // le dernier caractère, encore n fois
+        if (k->last >= ' ')
+            for (uint32_t c = k->last; n; n--)
+                put_char(k, c);
+        break;
+    case 'h': case 'l':                 // 4 : écrire en insérant, ou en remplaçant
+        for (int i = 0; i <= k->index; i++)
+            if (k->numbers[i] == 4)
+                k->insert = letter == 'h';
+        break;
+    case 'r': {                         // haut ; bas : la zone qui défile ; sans nombre, tout l'écran
+        uint32_t last = k->index && k->numbers[1] && k->numbers[1] < rows ? k->numbers[1] : rows;
+        if (n < last) {                 // au moins deux lignes
+            k->top = n - 1;
+            k->bottom = last;
+        } else
+            k->top = k->bottom = 0;
+        k->col = k->row = 0;
+        break;
+    }
     case 'H': case 'f':
         k->row = limit(n, rows);
         k->col = limit(k->index ? k->numbers[1] : 1, columns);
@@ -579,34 +935,114 @@ static void run_sequence(struct console *k, char letter)
         break;
     case 'u':
         k->col = k->saved_col;
-        k->row = k->saved_row;
+        k->row = k->saved_row < rows ? k->saved_row : rows - 1;
         break;
     case 'm': set_style(k); break;
     }
 }
 
+// Ce qui suit ESC quand ce n'est pas « [ »
+static void run_escape(struct console *k, char byte)
+{
+    switch (byte) {
+    case '[':
+        k->state = NUMBERS;
+        k->index = 0;
+        k->private = k->between = 0;
+        k->numbers[0] = 0;
+        break;
+    // Un texte qui n'est pas pour l'écran : « ESC ] 0 ; titre » pour le titre de la
+    // fenêtre, que bash envoie à chaque invite sur bien des serveurs. À lire jusqu'au bout.
+    case ']': case 'P': case '^': case '_': case 'X':
+        k->state = STRING;
+        k->string_length = 0;
+        break;
+    case '(': case ')':                 // le choix du jeu G0 ou G1 : un octet suit
+        k->state = CHARSET;
+        k->index = byte == ')';
+        break;
+    case '*': case '+': case '-': case '.': case '/': case '#': case '%': case ' ':
+        k->state = CHARSET;             // d'autres choix sans effet ici : un octet suit aussi
+        k->index = 2;
+        break;
+    case '7': save_cursor(k); break;
+    case '8': restore_cursor(k); break;
+    case 'D': line_feed(k, empty_cell(k)); break;           // descendre d'une ligne
+    case 'E':                                               // et revenir au début
+        k->col = 0;
+        line_feed(k, empty_cell(k));
+        break;
+    case 'M': reverse_line_feed(k); break;                  // monter d'une ligne
+    case 'c':                           // tout remettre à neuf
+        use_second_screen(k, 0);
+        reset_modes(k);
+        clear(k->cells);
+        k->col = k->row = 0;
+        mark(k, 0, rows - 1);
+        break;
+    case 27:                            // encore ESC : on recommence
+        k->state = ESCAPE;
+        break;
+    }
+}
+
+// Un texte qui n'est pas pour l'écran ne dépasse jamais cette longueur. Sans limite, un
+// ESC ] venu d'un fichier affiché par erreur avalerait tout ce qui suit, pour toujours.
+#define STRING_MAX 4096
+
 // Renvoie 1 si cet octet fait partie d'une séquence
 static int read_sequence(struct console *k, char byte)
 {
-    if (k->state == TEXT) {
-        if (byte != 27)
+    uint8_t o = (uint8_t)byte;
+    switch (k->state) {
+    case TEXT:
+        if (o != 27)
             return 0;
         k->state = ESCAPE;
-    } else if (k->state == ESCAPE) {
-        k->state = byte == '[' ? NUMBERS : TEXT;
-        k->index = k->private = 0;
-        k->numbers[0] = 0;
-    } else if (byte >= '0' && byte <= '9') {
+        return 1;
+    case ESCAPE:
+        k->state = TEXT;
+        run_escape(k, byte);
+        return 1;
+    case CHARSET:
+        if (k->index < 2)
+            k->frames[k->index] = o == '0';     // « 0 » : les cadres ; « B » et les autres : normal
+        k->state = TEXT;
+        return 1;
+    case STRING:                        // fini par la sonnerie (7) ou par « ESC \ »
+        if (o == 7 || o == 0x18 || o == 0x1A || ++k->string_length > STRING_MAX)
+            k->state = TEXT;
+        else if (o == 27)
+            k->state = STRING_ESCAPE;
+        return 1;
+    case STRING_ESCAPE:
+        k->state = TEXT;
+        if (o != '\\')
+            run_escape(k, byte);        // ce n'était pas la fin : une nouvelle séquence
+        return 1;
+    case NUMBERS: case IGNORED:
+        break;
+    }
+    // Après « ESC [ » : des nombres séparés par « ; », puis une lettre qui dit quoi faire
+    if (o == 27)
+        k->state = ESCAPE;
+    else if (o == 0x18 || o == 0x1A)    // abandon
+        k->state = TEXT;
+    else if (o < ' ')
+        return 0;                       // un retour à la ligne au milieu : il compte quand même
+    else if (o >= '0' && o <= '9') {
         if (k->numbers[k->index] < 10000)
-            k->numbers[k->index] = k->numbers[k->index] * 10 + (uint32_t)(byte - '0');
-    } else if (byte == ';') {
+            k->numbers[k->index] = k->numbers[k->index] * 10 + (uint32_t)(o - '0');
+    } else if (o == ';' || o == ':') {
         if (k->index + 1 < MAX_NUMBERS)
             k->numbers[++k->index] = 0;
         else
             k->state = IGNORED;         // trop longue : la lire sans la suivre
-    } else if (byte == '?')
-        k->private = 1;
-    else if (byte >= '@' || byte < ' ') {       // une lettre la termine
+    } else if (o >= '<' && o <= '?')
+        k->private = byte;
+    else if (o < '0')
+        k->between = byte;
+    else if (o >= '@' && o <= '~') {    // une lettre la termine
         if (k->state == NUMBERS)
             run_sequence(k, byte);
         k->state = TEXT;

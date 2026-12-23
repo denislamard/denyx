@@ -44,6 +44,8 @@ struct net_device {
     int loopback;                   // « lo » : ce qu'on envoie revient aussitôt
     int link;                       // 1 : le câble (ou le téléphone) est là
     int gone;                       // débranchée : n'envoie plus rien
+    int quiet;                      // son adresse n'est pas annoncée à l'écran après le
+                                    //     démarrage : une commande s'en charge (wifi)
     // Envoie une trame entière, en-tête Ethernet compris. Appelée sous net_lock ; peut
     // dormir. Renvoie 0 ou une erreur.
     int (*send)(struct net_device *d, const void *frame, int length);

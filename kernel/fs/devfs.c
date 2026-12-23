@@ -14,6 +14,7 @@
 #include "fs/devfs.h"
 #include "console/console.h"
 #include "console/line.h"
+#include "drivers/keyboard.h"
 #include "lib/kprintf.h"
 #include "lib/memory.h"
 #include "lib/random.h"
@@ -104,6 +105,13 @@ static int64_t console_write(struct node *n, const void *buffer, uint64_t offset
                      last || done / PART % PARTS_PER_DRAW == PARTS_PER_DRAW - 1);
     }
     return (int64_t)count;
+}
+
+// Pour SYS_POLL : une touche attend-elle ce programme ? Écrire ne fait jamais attendre.
+static int console_poll(struct node *n)
+{
+    int ours = console_of(n) == console_current() && process_in_foreground();
+    return POLL_WRITE | (ours && keyboard_has_character() ? POLL_READ : 0);
 }
 
 // ── null et zero ──
@@ -251,7 +259,8 @@ struct node *devfs_init(void)
 {
     static const struct node_operations root_operations = { .find = find, .list = list };
     static const struct node_operations
-        console_operations = { .read = console_read, .write = console_write, .change = change },
+        console_operations = { .read = console_read, .write = console_write, .change = change,
+                               .poll = console_poll },
         null_operations = { .read = null_read, .write = null_write },
         zero_operations = { .read = zero_read, .write = null_write },
         full_operations = { .read = zero_read, .write = full_write },

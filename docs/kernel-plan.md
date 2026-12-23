@@ -326,6 +326,11 @@ qu'un programme fautif est arrêté sans gêner le reste (`make test-user`).
   le second écran et les six consoles marchent sans rien savoir de plus. Le noyau garde
   les pixels tant qu'une case les montre, et abandonne les plus anciennes images quand
   il y en a trop (`make test-img`).
+- La capture d'écran : `screenshot` demande les pixels d'une console par l'appel
+  `SYS_CONSOLE_CAPTURE`, et les écrit en PNG (`user/bin/screenshot/png.c`, qui contient
+  une petite compression deflate). Le noyau ne relit pas l'écran : la fonction qui
+  dessine les cases sait aussi dessiner dans une mémoire ordinaire, et la console
+  redessine ainsi tout son contenu, curseur compris (`make test-screenshot`).
 - Le premier démarrage demande un nom et un mot de passe (`user/bin/login/setup.c`). La clé
   n'en contient aucun avant.
 - Les comptes : `login`, `su`, `sudo`, `passwd`, `adduser`, `id`, `chmod`, `chown` (`make

@@ -10,6 +10,7 @@
 // aussitôt dans la file, comme si on venait de le recevoir. 127.0.0.1 est sur elle.
 #include "net/net.h"
 #include "arch/x86_64/timer.h"
+#include "fs/poll.h"
 #include "lib/kprintf.h"
 #include "lib/memory.h"
 #include "lib/string.h"
@@ -88,6 +89,7 @@ void net_wake(struct thread_queue *q)
     uint64_t flags = spin_lock(&wait_lock);
     wake_all(q);
     spin_unlock(&wait_lock, flags);
+    poll_notify();                      // et ceux qui surveillent plusieurs fichiers
 }
 
 // ── La file ──

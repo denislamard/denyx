@@ -10,6 +10,7 @@
 #include "drivers/keyboard.h"
 #include "drivers/rtc.h"
 #include "fs/ext2.h"
+#include "fs/poll.h"
 #include "fs/rights.h"
 #include "init/prompt.h"
 #include "lib/kprintf.h"
@@ -94,6 +95,22 @@ static int64_t sys_open(struct interrupt_frame *f)
 static int64_t sys_close(struct interrupt_frame *f)
 {
     return file_close(files(), (int)f->rdi);
+}
+
+// Attendre plusieurs fichiers à la fois : voir fs/poll.h
+static int64_t sys_poll(struct interrupt_frame *f)
+{
+    struct poll_entry entries[MAX_OPEN_FILES];
+    uint64_t count = f->rsi;
+    if (count > MAX_OPEN_FILES)
+        return ERROR_INVALID;
+    int error = user_read(entries, f->rdi, count * sizeof(entries[0]));
+    if (error || (error = user_check(f->rdi, count * sizeof(entries[0]), 1)))
+        return error;
+    int ready = poll_files(files(), entries, (int)count, (int64_t)f->rdx);
+    if (ready >= 0 && (error = user_write(f->rdi, entries, count * sizeof(entries[0]))))
+        return error;
+    return ready;
 }
 
 // Une lecture peut rendre moins que demandé : au programme de recommencer
@@ -582,6 +599,48 @@ static int64_t sys_console_size(struct interrupt_frame *f)
 }
 
 // Les pixels viennent du programme : on en prend une copie, que la console garde
+// La partie de SYS_WIFI réservée à root : s'associer, échanger les clés
+static int64_t sys_wifi_root(struct interrupt_frame *f)
+{
+    int action = (int)f->rdi, error;
+    switch (action) {
+    case WIFI_CONNECT: {
+        struct wifi_connect request;
+        error = user_read(&request, f->rdx, sizeof(request));
+        return error ? error : wifi_call(action, 0, &request);
+    }
+    case WIFI_SET_KEYS: {
+        struct wifi_keys keys;
+        error = user_read(&keys, f->rdx, sizeof(keys));
+        int64_t result = error ? error : wifi_call(action, 0, &keys);
+        memset(&keys, 0, sizeof(keys));     // ne pas laisser de clés sur la pile
+        return result;
+    }
+    case WIFI_TEST_KEYS: {
+        struct wifi_keys keys;
+        int64_t result = wifi_call(action, 0, &keys);
+        return result ? result : user_write(f->rdx, &keys, sizeof(keys));
+    }
+    case WIFI_RECEIVE: case WIFI_SEND: case WIFI_TEST_GIVE: case WIFI_TEST_TAKE: {
+        // Un message de clé, dans un sens ou dans l'autre
+        int sending = action == WIFI_SEND || action == WIFI_TEST_GIVE;
+        if (sending && (!f->rsi || f->rsi > WIFI_KEY_MESSAGE_MAX))
+            return ERROR_MESSAGE_TOO_BIG;
+        uint8_t *message = kmalloc(WIFI_KEY_MESSAGE_MAX);
+        if (!message)
+            return ERROR_NO_MEMORY;
+        int64_t result = sending ? user_read(message, f->rdx, f->rsi) : 0;
+        if (!result)
+            result = wifi_call(action, f->rsi, message);
+        if (!sending && result > 0 && (error = user_write(f->rdx, message, (uint64_t)result)))
+            result = error;
+        kfree(message);
+        return result;
+    }
+    }
+    return wifi_call(action, 0, 0);     // WIFI_DISCONNECT, ou une action inconnue
+}
+
 // La carte Wi-Fi : la voir, chercher les réseaux, lire la liste
 static int64_t sys_wifi(struct interrupt_frame *f)
 {
@@ -591,15 +650,11 @@ static int64_t sys_wifi(struct interrupt_frame *f)
         int error = result == 1 ? user_write(f->rdx, &info, sizeof(info)) : 0;
         return error ? error : result;
     }
-    if (f->rdi == WIFI_CONNECT || f->rdi == WIFI_DISCONNECT) {
+    if (f->rdi >= WIFI_CONNECT) {
         // Changer de réseau concerne toute la machine : root seulement
-        struct wifi_connect request;
         if (identity_current()->uid)
             return ERROR_NOT_PERMITTED;
-        if (f->rdi == WIFI_DISCONNECT)
-            return wifi_call(WIFI_DISCONNECT, 0, 0);
-        int error = user_read(&request, f->rdx, sizeof(request));
-        return error ? error : wifi_call(WIFI_CONNECT, 0, &request);
+        return sys_wifi_root(f);
     }
     if (f->rdi != WIFI_NETWORKS)
         return wifi_call((int)f->rdi, 0, 0);
@@ -639,6 +694,37 @@ static int64_t sys_console_image(struct interrupt_frame *f)
     if (error)
         kfree(pixels);
     return error;
+}
+
+// Une capture d'écran. La console la dessine dans la mémoire du noyau, verrou fermé,
+// puis on la copie chez le programme : sa mémoire à lui peut manquer en cours de route,
+// ce qu'il ne faut pas découvrir avec un verrou en main.
+static int64_t sys_console_capture(struct interrupt_frame *f)
+{
+    uint32_t width, height;
+    if (f->rdi > CONSOLE_COUNT)
+        return ERROR_INVALID;
+    int mine = console_current(), console = f->rdi ? (int)f->rdi - 1 : mine;
+    if (console != mine && identity_current()->uid)     // l'écran de quelqu'un d'autre
+        return ERROR_NOT_PERMITTED;
+    console_screen_size(&width, &height);
+    if (!width || !height)
+        return ERROR_NO_DEVICE;
+    uint64_t size = (uint64_t)width * height * 4;
+    if (f->rdx) {
+        if (f->rdx < size)
+            return ERROR_INVALID;
+        uint32_t *pixels = kmalloc(size);
+        if (!pixels)
+            return ERROR_NO_MEMORY;
+        int error = kprint_capture(console, pixels);
+        if (!error)
+            error = user_write(f->rsi, pixels, size);
+        kfree(pixels);
+        if (error)
+            return error;
+    }
+    return (int64_t)(width | (uint64_t)height << 16);
 }
 
 static int64_t sys_console(struct interrupt_frame *f)
@@ -886,6 +972,7 @@ static const handler handlers[] = {
     [SYS_SOCKET_NAME] = sys_socket_name, [SYS_PEER_NAME] = sys_peer_name,
     [SYS_SET_OPTION] = sys_set_option, [SYS_NETWORK] = sys_network, [SYS_CLOCK] = sys_clock,
     [SYS_CONSOLE_IMAGE] = sys_console_image, [SYS_WIFI] = sys_wifi,
+    [SYS_CONSOLE_CAPTURE] = sys_console_capture, [SYS_POLL] = sys_poll,
 };
 #define HANDLER_COUNT (sizeof(handlers) / sizeof(handlers[0]))
 

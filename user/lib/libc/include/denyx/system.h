@@ -32,6 +32,11 @@ int console_cell_size(int fd, int *width, int *height);     // une case, en pixe
 // ne fait pas défiler l'écran et ne peut pas être plus grande que lui : il faut d'abord
 // écrire assez de lignes, puis remonter (voir user/bin/img.c).
 int console_image(int fd, const void *pixels, int width, int height);
+// Une capture d'écran : ce que montre la console `number`, de 1 à 6, ou la nôtre avec 0.
+// Une autre que la nôtre demande d'être root. pixels : `size` octets, rangés comme
+// ci-dessus, 4 × largeur × hauteur au moins. Avec size à 0, rien n'est copié : c'est la
+// façon de demander la taille de l'écran, en pixels, avant de réserver la mémoire.
+int console_capture(int number, void *pixels, size_t size, int *width, int *height);
 
 // ── Le temps, en millisecondes ──
 int sleep_ms(long ms);

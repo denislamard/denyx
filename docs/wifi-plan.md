@@ -29,9 +29,9 @@ la box (les quatre messages EAPOL) est le travail du système.
 |---|---|---|
 | 1 | Trouver la carte et démarrer son firmware | Intel : écrit, à essayer sur le PC de bureau. MediaTek : **marche** sur le portable (22 décembre 2026) |
 | 2 | Chercher les réseaux (scan) et les afficher | La liste commune est écrite et testée. MediaTek : **marche** sur le portable (23 décembre 2026, 8 réseaux trouvés). Intel : à faire |
-| 3 | Se connecter à la box, en deux parties (voir plus bas) | le calcul WPA2, `wifi scan` et l'association (`wifi connect`) sont écrits et testés sous QEMU ; `wifi scan` et `wifi connect` sont à essayer sur le portable ; l'échange des clés reste à brancher |
-| 4 | La carte devient `wlan0` dans la pile réseau, DHCP | à faire |
-| 5 | Connexion automatique au démarrage si `/etc/wifi.conf` existe | à faire |
+| 3 | Se connecter à la box, en deux parties (voir plus bas) | **marche** sur le portable en 2,4 GHz, clés WPA2 comprises (23 décembre 2026). En 5 GHz sur le canal 52, la box ne répond pas : à comprendre |
+| 4 | La carte devient `wlan0` dans la pile réseau, DHCP | **marche** sur le portable en 2,4 GHz (23 décembre 2026) : un `wget` en https est passé par le Wi-Fi, sans câble |
+| 5 | Connexion automatique au démarrage si `/etc/wifi.conf` existe | **marche** sur le portable d'après Denis (23 décembre 2026) : connecté après un redémarrage (`wifi auto`, lancé par `/etc/init.conf`) |
 
 ## Étape 1 sur l'Intel BE200 : trouver la carte et démarrer son firmware
 
@@ -307,8 +307,9 @@ Trois choix pour cette première recherche :
 - **La liste des canaux est celle du « monde »**, la plus prudente : 1 à 13 en
   2,4 GHz, 36 à 165 en 5 GHz, rien en 6 GHz. Quand denyx saura dans quel pays il
   est, il pourra en donner une plus large.
-- **La recherche se fait au démarrage**, et bloque l'écran quelques secondes (vingt
-  au plus). C'est provisoire : elle ira dans la commande `wifi scan`.
+- **La recherche se faisait au démarrage** jusqu'au 23 décembre 2026, et bloquait
+  l'écran deux secondes. Elle ne se fait plus que sur demande : `wifi scan`, ou
+  `wifi auto` lancé par `init` (voir l'étape 3).
 
 Devant chaque trame, la carte pose un descripteur : six mots, puis des groupes
 facultatifs. Le pilote y lit le canal où la carte écoutait et la force du signal
@@ -500,10 +501,15 @@ Le premier passage du ring 3 au ring 0 pour le Wi-Fi.
 | La fonction `wifi()` | `user/lib/libc` (`denyx/network.h`) | l'appel système, pour les programmes |
 | La commande | `user/bin/wifi.c` | `wifi` (la carte), `wifi scan` (la liste) |
 
-Le pilote MediaTek s'inscrit après sa recherche du démarrage. Pour `wifi scan`, il
-rallume le MAC, écoute, puis l'éteint (`scan_again`). **À essayer sur le portable** :
-une deuxième recherche sur la vraie carte n'a jamais été faite. Si elle échoue, la
-raison s'affiche à l'écran, et `wifi` seul la redonne (« last search failed »).
+Le pilote MediaTek s'inscrit dès que le firmware tourne, sans chercher (ligne
+« wifi: READY » au démarrage). Pour `wifi scan`, il rallume le MAC, écoute, puis
+l'éteint (`scan_again`). Si la recherche échoue, la raison s'affiche à l'écran, et
+`wifi` seul la redonne.
+
+Une recherche qui n'entend pas une seule trame est refaite une fois. C'est arrivé
+le 23 décembre 2026 à la recherche du démarrage (« 0 frames heard in 1955 ms »),
+juste après que le firmware s'était réparé, alors que la recherche suivante a tout
+entendu. La cause n'est pas connue.
 
 `make test-wifi-command` l'essaie sous QEMU avec une fausse carte (`wifi_test_device`),
 qui « entend » les six réseaux du test de la liste, et dont une borne accepte
@@ -543,8 +549,13 @@ On n'annonce à la borne que les débits simples, jusqu'à 54 Mb/s : ni 802.11n,
 ac, ni ax. C'est plus lent que ce que la carte sait faire, mais bien plus court à
 écrire ; les débits rapides viendront quand la connexion marchera.
 
-**À essayer sur le portable.** Rien de tout cela n'a touché la vraie carte. Si
-`wifi connect` échoue, l'écran montre quatre lignes « join: » :
+**Marche sur le portable** (23 décembre 2026, du premier coup) : `wifi scan` a
+refait une recherche (9 réseaux), puis `sudo wifi connect 1` s'est associé à la
+Bbox en 2,4 GHz, canal 1. Deux trames émises, deux comptes rendus de la carte,
+« ASSOCIATED » avec le numéro 22, et le premier message de l'échange des clés reçu
+de la box.
+
+Si `wifi connect` échoue pendant l'association, l'écran montre quatre lignes « join: » :
 
 | Ligne | Ce qu'elle dit |
 |---|---|
@@ -553,12 +564,157 @@ ac, ni ax. C'est plus lent que ce que la carte sait faire, mais bien plus court 
 | `heard H frames, A from it (kinds K), M key messages` | entend-on la borne ; `kinds` a un bit par sorte de trame (bit 8 : ses balises, bit 11 : réponse d'authentification, bit 1 : réponse d'association, bit 18 : des données) |
 | `auth a code c, assoc a code c, left l code c` | ses réponses, et son renvoi éventuel |
 
+### Ce qui est écrit : l'échange des clés
+
+`sudo wifi connect 1` va maintenant jusqu'aux clés :
+
+1. il demande le mot de passe du réseau, **affiché pendant la saisie**, et en tire
+   la clé de 256 bits (c'est le calcul long : 8192 SHA-1) ;
+2. il demande au noyau de s'associer (`WIFI_CONNECT`) ;
+3. il fait l'échange des quatre messages avec `user/lib/wpa`. Le noyau ne fait que
+   porter les messages : `WIFI_RECEIVE` rend le prochain message de la box,
+   `WIFI_SEND` envoie notre réponse ;
+4. il donne les deux clés à la carte (`WIFI_SET_KEYS`), qui chiffre et déchiffre
+   ensuite elle-même ;
+5. il retient le réseau dans `/etc/wifi.conf` (voir plus bas) ;
+6. il reste connecté : voir « `wlan0` » plus bas.
+
+| Morceau | Où | Rôle |
+|---|---|---|
+| La boîte aux lettres | `kernel/net/wifi.c` | garde les messages de clé de la box jusqu'à ce que `wifi` les lise |
+| `listener` | `mt7902.c` | le thread « wifi » du noyau, qui lit la carte tant qu'on est associé ; `WIFI_RECEIVE` ne fait qu'attendre la boîte aux lettres |
+| `send_key_message` | `mt7902.c` | une trame de données, par la file des données de la carte : en clair pendant le premier échange, chiffrée ensuite si la box nous a écrit chiffré |
+| `set_keys` | `mt7902.c` | UNI `STA_REC_UPDATE` avec la boîte `STA_REC_KEY_V2` (17), chiffrement 5 (CCMP) : la clé de nos trames dans la case de la box (1), la clé de groupe dans la nôtre (19) ; `mt76_connac_mcu_add_key` dans Linux |
+
+Le canal demandé pour s'associer est gardé jusqu'à la fin de l'échange, comme le
+fait Linux, puis rendu.
+
+`/etc/wifi.conf`, lisible par root seul :
+
+```
+ssid=NOM-DU-RESEAU
+psk=64 chiffres hexadécimaux
+```
+
+Il n'est écrit qu'après un échange réussi, donc avec un mot de passe vérifié par la
+box. La fois suivante, `wifi connect` s'en sert sans rien demander. `sudo wifi
+forget` l'efface. C'est aussi ce fichier que lira la connexion automatique.
+
+Un mauvais mot de passe : la box ne le dit pas, elle ignore notre réponse et répète
+son premier message, puis nous renvoie. `wifi` affiche alors « wrong password? ».
+
+Ce que `wifi` ne vérifie pas encore : que la box annonce dans son troisième message
+la même protection que dans ses balises (`wpa_session.ap_rsn`). Il faudrait garder
+cet élément pendant la recherche.
+
+`make test-wifi-command` essaie tout cela sous QEMU : le programme de test joue la
+box (`user/lib/wpa/test_ap.h`) face à la vraie commande `wifi`, par trois appels
+réservés à la fausse carte (`WIFI_TEST_...`). Bon mot de passe, clé retenue,
+mauvais mot de passe.
+
+**Marche sur le portable** (23 décembre 2026, du premier coup) avec la Bbox en
+2,4 GHz : « CONNECTED », clés acceptées par la carte, réseau retenu, et deux trames
+chiffrées de la box lues par la carte en deux secondes, aucune illisible.
+
+**Ne marche pas en 5 GHz sur le canal 52** (même essai) : le firmware accorde le
+canal (287 ms), on entend les balises de la box (6 trames), mais nos trois demandes
+d'authentification ne partent pas : aucun compte rendu de la carte, aucun tampon
+rendu. Piste non vérifiée : les canaux 52 à 144 sont partagés avec les radars
+(« DFS »), et le firmware refuse peut-être d'y émettre tant qu'on ne lui a pas dit
+dans quel pays on est avec les bons drapeaux (`set_channel_domain`, et dans Linux
+`mt7921_mcu_set_clc`). À reprendre après `wlan0`.
+
+### Ce qui est écrit : `wlan0`, les données
+
+Avec les clés, la carte devient une carte réseau comme une autre pour le reste du
+noyau : `wlan0` (`struct net_device`, voir `kernel/net/net.h`). Elle est déclarée
+au démarrage, « sans câble ». Quand `wifi` a donné les clés, le pilote dit que le
+câble est branché (`net_link_changed`), et la pile réseau demande aussitôt une
+adresse à la box, comme pour une carte filaire (DHCP, `kernel/net/dhcp.c`).
+
+| Morceau | Où | Rôle |
+|---|---|---|
+| Traduire | `kernel/net/wifi_data.c` | une trame Ethernet devient une trame de données Wi-Fi vers la box, et l'inverse. Rien n'y dépend de la carte. Testé au démarrage en mode test |
+| Émettre | `net_send`, `send_frame` dans `mt7902.c` | la trame part avec le bit « à chiffrer » (`TXD3_PROTECT_FRAME`) : la carte ajoute elle-même l'en-tête de chiffrement et chiffre, avec la clé rangée dans la case de la box |
+| Les tampons | `take_slot` | 64 tampons d'émission. Le numéro du tampon sert de jeton, que la carte rend quand la trame est partie (message `TX_FREE`). Sans nouvelle pendant deux secondes, on reprend le tampon quand même |
+| Recevoir | `on_join_frame` | la carte déchiffre et dit si elle a réussi (`RXD1`). Une trame en clair ne monte jamais dans le réseau, sauf un message de clé pendant le premier échange |
+| Écouter | `listener` | le thread « wifi » lit les anneaux de la carte tant qu'on est associé |
+| Un seul à la fois | `c->busy` | un verrou : le thread d'un programme, celui du réseau et `listener` ne parlent jamais à la carte en même temps |
+
+Le débit. Les trames de gestion et les messages de clé partent au débit le plus
+lent (1 Mb/s en 2,4 GHz), le plus sûr. Pour les données, on laisse la carte choisir
+parmi les débits annoncés (jusqu'à 54 Mb/s), comme le fait Linux. Comme cela n'a
+jamais touché la vraie carte, `wifi connect` se méfie : si aucune adresse n'arrive
+en 8 secondes, il affiche les compteurs, passe les données au débit le plus lent
+(`WIFI_SLOW`) et attend encore 12 secondes. L'écran dit alors lequel des deux marche.
+
+Rester connecté. La box change de temps en temps la clé des trames envoyées à tout
+le monde, et il faut lui répondre avec les clés de l'échange. C'est la commande
+`wifi` qui les connaît : après « CONNECTED », un processus enfant reste en
+arrière-plan et attend ces messages (`keep` dans `user/bin/wifi/wifi.c`). Il finit
+quand on fait `sudo wifi disconnect`, ou quand la box nous renvoie.
+
+`wifi` sans argument montre la connexion, l'adresse et les compteurs ; `ifconfig`
+montre `wlan0` comme les autres cartes.
+
+### Ce qui est écrit : la connexion automatique
+
+`/etc/init.conf` lance `wifi auto` au démarrage. S'il y a un réseau retenu dans
+`/etc/wifi.conf`, il cherche les réseaux et s'y connecte sans rien demander ; si la
+box n'y est pas, il cherche de nouveau, quatre fois en tout. Il reste ensuite le
+processus qui garde la connexion. Ce qu'il écrit va dans `/run/log/wifi` ;
+`service` montre son état.
+
+Tout cela se passe pendant qu'on se présente à `login`, et rien ne s'écrit à
+l'écran : le noyau n'annonce pas l'adresse de `wlan0` (`quiet` dans
+`struct net_device`), car la ligne tombait sur l'invite du shell, ou au milieu
+d'une commande en cours de saisie. À la place, l'écran d'accueil dit où en est le
+Wi-Fi (« searching for networks... », « connecting to NOM... », « waiting for an
+address », puis l'adresse), d'après `activity` dans `struct wifi_info`, et `wifi`
+le redit à tout moment.
+
+### Ne pas retaper le mot de passe quand la clé USB est refaite
+
+`make usb` efface toute la clé, donc aussi `/etc/wifi.conf`. Pour ne pas redonner
+le mot de passe à chaque fois, le PC qui fabrique la clé garde le réseau pour lui :
+
+```
+make wifi-key              une fois : demande le nom du réseau et son mot de passe
+make usb DEV=/dev/sdX      à chaque clé : rien à redonner
+```
+
+`make wifi-key` (`usbkey/wifi_key.py`) écrit `local/etc/wifi.conf`, au format de
+denyx : le nom, et la clé tirée du mot de passe. Le dossier `local/` a la forme de
+la racine de denyx, et n'est pas dans le dépôt (`.gitignore`). `make usb`
+(`usbkey/add_local.py`) en copie le contenu dans une image à part,
+`build/denyx-usb.img`, et c'est elle qui va sur la clé. Sur la clé, ces fichiers
+sont à root et lisibles par lui seul. L'image de `make image`, qui sert aux tests,
+n'en contient rien.
+
+Au premier démarrage de la clé, `wifi auto` trouve le réseau et s'y connecte,
+avant même qu'on ait créé son compte.
+
+**Marche sur le portable** (23 décembre 2026, Bbox en 2,4 GHz, adaptateur RJ45
+débranché) : `wlan0` a reçu son adresse, un `wget` du site de Denis en https est
+arrivé au bout, et denyx s'est reconnecté seul après un redémarrage. Il n'y a pas eu
+de photo de cet essai : on ne sait pas si les données passent au débit choisi par
+la carte ou s'il a fallu retomber au plus lent. `wifi` le dit, par « (lowest rate) »
+sur la ligne « data frames ».
+
+Ce qui manque, connu :
+
+- se reconnecter tout seul quand la connexion est perdue ;
+- refuser une trame chiffrée rejouée (le numéro de chaque trame est dans `RXD`,
+  on ne le compare pas encore) ;
+- les débits rapides (HT, VHT, HE) et les trames groupées ;
+- le 5 GHz sur les canaux partagés avec les radars, le 6 GHz, les réseaux au nom
+  caché.
+
 ### Ce qui reste, dans l'ordre
 
-1. Essayer `wifi scan` puis `sudo wifi connect NUMÉRO` sur le portable.
-2. Un thread du noyau qui écoute la carte en permanence : aujourd'hui, elle n'est
-   lue que pendant une recherche ou une association.
-3. Demander le mot de passe (affiché), puis faire passer les messages de l'échange entre la carte et `wifi`, donner les
-   clés à la carte.
-4. `wlan0` et DHCP, puis `/etc/wifi.conf` et la connexion automatique.
+Rien de ceci n'est commencé : chaque point attend que Denis le demande.
 
+1. Comprendre pourquoi rien ne part en 5 GHz sur le canal 52.
+2. Les réseaux au nom caché.
+3. Se reconnecter tout seul, refuser les trames rejouées.
+4. Les débits rapides.

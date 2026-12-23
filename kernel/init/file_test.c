@@ -112,15 +112,18 @@ static void test_content(void)
     // Écrire dans un fichier de l'archive le recopie : l'archive ne change pas
     fd = file_open(t, "/etc/init.conf", OPEN_READ_WRITE);
     int64_t size = file_seek(t, fd, 0, SEEK_FROM_END);
-    uint8_t original[1000];
+    // De la marge : ce fichier grossit avec chaque service ajouté (il a passé les
+    // 1000 octets avec le Wi-Fi, et le test ne lisait que cela)
+    static uint8_t original[8192], copy[8192];
+    expect(size > 4 && size < (int64_t)sizeof(original), 1);
     file_seek(t, fd, 0, SEEK_FROM_START);
     expect(file_read(t, fd, original, sizeof(original)), size);
     file_seek(t, fd, 0, SEEK_FROM_START);
     expect(file_write(t, fd, "JUNK", 4), 4);
     file_seek(t, fd, 0, SEEK_FROM_START);
-    expect(file_read(t, fd, buffer, sizeof(buffer)), size);
-    expect(memory_equal(buffer, "JUNK", 4) && memory_equal(buffer + 4, original + 4,
-                                                           (size_t)size - 4), 1);
+    expect(file_read(t, fd, copy, sizeof(copy)), size);
+    expect(memory_equal(copy, "JUNK", 4) && memory_equal(copy + 4, original + 4,
+                                                         (size_t)size - 4), 1);
     file_seek(t, fd, 0, SEEK_FROM_START);
     expect(file_write(t, fd, original, 4), 4);
     expect(file_close(t, fd), 0);

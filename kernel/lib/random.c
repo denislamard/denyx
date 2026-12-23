@@ -7,6 +7,12 @@
 //
 // À chaque demande, la clé est remplacée par le début du résultat : même en lisant la
 // mémoire du noyau, on ne retrouverait pas les nombres déjà donnés.
+//
+// Le départ ne suffit pas toujours : sans RDRAND (un vieux PC, ou la machine imitée par
+// QEMU), l'heure se devine et le compteur de cycles varie peu d'une mesure à la suivante.
+// Le hasard continue donc d'arriver en route, à chaque interruption : voir random_event.
+// Les clés d'une connexion chiffrée (https, ssh) sont tirées bien après le démarrage,
+// quand des centaines d'interruptions sont passées.
 #include "lib/random.h"
 #include "drivers/rtc.h"
 #include "lib/memory.h"
@@ -23,13 +29,6 @@ static uint64_t cycles(void)
     return (uint64_t)high << 32 | low;
 }
 
-static int has_rdrand(void)
-{
-    uint32_t a = 1, b, c = 0, d;
-    __asm__ volatile ("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-    return c >> 30 & 1;
-}
-
 static uint64_t from_processor(void)
 {
     uint64_t value;
@@ -40,6 +39,18 @@ static uint64_t from_processor(void)
             return value;
     }
     return 0;
+}
+
+static int has_rdrand(void)
+{
+    uint32_t a = 1, b, c = 0, d;
+    __asm__ volatile ("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (!(c >> 30 & 1))
+        return 0;
+    // Des processeurs l'annoncent et rendent pourtant toujours la même valeur (un défaut
+    // connu de certains AMD) : trois tirages identiques, et on fait sans lui
+    uint64_t first = from_processor(), second = from_processor(), third = from_processor();
+    return first != second || second != third;
 }
 
 static uint32_t rotate(uint32_t x, int n)
@@ -85,6 +96,32 @@ static void mix(uint64_t a, uint64_t b)
     memcpy(key, block, sizeof(key));
 }
 
+// ── Le hasard qui arrive en route ──
+// Une touche, un paquet du réseau, un bloc lu sur la clé USB, un battement d'horloge :
+// chaque interruption tombe à un instant que personne ne connaît au cycle près. On le
+// verse dans un petit réservoir, à très peu de frais (c'est appelé des centaines de fois
+// par seconde). Le réservoir rejoint la clé à la demande suivante, où ChaCha20 le
+// mélange pour de bon.
+static uint64_t pool[2];
+static struct spinlock pool_lock;
+
+void random_event(uint64_t what)
+{
+    uint64_t now = cycles();
+    uint64_t flags = spin_lock(&pool_lock);
+    pool[0] = (pool[0] << 13 | pool[0] >> 51) ^ now;
+    pool[1] = (pool[1] << 29 | pool[1] >> 35) + (what ^ pool[0] * 0x9E3779B97F4A7C15ull);
+    spin_unlock(&pool_lock, flags);
+}
+
+static void mix_events(void)                    // avec le verrou
+{
+    uint64_t flags = spin_lock(&pool_lock);
+    uint64_t a = pool[0], b = pool[1];
+    spin_unlock(&pool_lock, flags);
+    mix(a ^ cycles(), b);
+}
+
 void random_init(void)
 {
     int rdrand = has_rdrand();
@@ -101,7 +138,7 @@ void random_fill(void *buffer, size_t size)
     uint32_t block[16];
     while (size) {                              // par morceaux : le verrou coupe les interruptions
         uint64_t flags = spin_lock(&lock);
-        mix(cycles(), 0);
+        mix_events();
         for (int i = 0; i < 16 && size; i++) {
             next_block(block);
             size_t n = size < sizeof(block) ? size : sizeof(block);

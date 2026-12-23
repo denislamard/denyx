@@ -85,6 +85,14 @@ const struct test_case tool_cases[] = {
       "current ar archive\nELF 64-bit LSB relocatable, x86-64, not stripped\n"
       "POSIX shell script, ASCII text executable\nfile: nope: no such file or directory\n"
       "usage: file [-b] FILE...\n       -b: without the name   -: reads the input\n", 2 },
+    // screenshot : dans un fichier, puis dans un tube. La taille de l'image, qui est celle
+    // de l'écran, est coupée par cut.
+    { "screenshot -q s.png; file -b s.png | cut -d , -f 1,3; screenshot - | file -b - | cut -d , -f 1; "
+      "screenshot nope/s.png; screenshot -c 7",
+      "PNG image data, 8-bit/color RGB\nPNG image data\n"
+      "screenshot: nope/s.png: no such file or directory\n"
+      "usage: screenshot [-d SECONDS] [-c CONSOLE] [-q] [FILE]\n"
+      "       FILE is a PNG image; - writes it to the output\n", 2 },
     // Les motifs
     { "echo 'abc\nABC\nxaabc\na.c\nÉté\n\nab' > a; grep abc a; grep -i ABC a; grep -c . a; grep -n '^a' a; grep -v '[a-z]' a",
       "abc\nxaabc\nabc\nABC\nxaabc\n6\n1:abc\n4:a.c\n7:ab\nABC\n\n", 0 },

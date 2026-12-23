@@ -188,7 +188,9 @@ void dhcp_receive(struct net_device *d, const uint8_t *m, int length)
         d->dhcp = DHCP_BOUND;
         d->dhcp_tries = 0;
         schedule(d, (uint64_t)d->lease * 1000 / 2);
-        if (changed && net_started)     // au démarrage, net_print le dira
+        // Au démarrage, net_print le dira. Pour le Wi-Fi, c'est la commande wifi
+        // qui le dit : ici, la ligne tomberait au milieu de ce que tape l'utilisateur.
+        if (changed && net_started && !d->quiet)
             print_address(d);
     }
 }
@@ -209,7 +211,8 @@ void dhcp_timer(void)
             // Garder notre adresse : on la redemande au serveur. Au bout de 5 essais
             // sans réponse, on l'abandonne.
             if (d->dhcp == DHCP_RENEW && ++d->dhcp_tries > 5) {
-                kprintf("%s: address lost\n", d->name);
+                if (!d->quiet)
+                    kprintf("%s: address lost\n", d->name);
                 d->address = d->netmask = d->gateway = d->dns = 0;
                 arp_forget(d);
                 dhcp_start(d);

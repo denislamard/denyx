@@ -72,6 +72,7 @@ int tcp_accept(struct socket *s, struct tcp **accepted);
 void tcp_attach(struct tcp *t, struct socket *s);
 int64_t tcp_read(struct socket *s, void *data, uint64_t length);
 int64_t tcp_write(struct socket *s, const void *data, uint64_t length);
+int tcp_poll(struct socket *s);                  // POLL_... : ce qui ne ferait pas attendre
 void tcp_shutdown_write(struct socket *s);
 void tcp_close(struct socket *s);               // la socket est fermée
 void tcp_remote(struct tcp *t, uint32_t *address, uint16_t *port);

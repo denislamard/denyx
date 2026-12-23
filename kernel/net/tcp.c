@@ -688,6 +688,27 @@ int64_t tcp_read(struct socket *s, void *buffer, uint64_t length)
     return n;
 }
 
+// Pour SYS_POLL : ce que tcp_read et tcp_write feraient tout de suite, sans attendre
+int tcp_poll(struct socket *s)
+{
+    struct tcp *t = s->tcp;
+    if (!t)
+        return POLL_HANGUP;             // jamais connectée
+    if (t->state == LISTEN)
+        return t->waiting ? POLL_READ : 0;      // accept ne ferait pas attendre
+    if (t->state == SYN_SENT)
+        return 0;
+    int state = 0;
+    if (t->receive_count || t->fin_received || t->state == CLOSED || s->read_closed)
+        state |= POLL_READ;             // des octets, ou la fin
+    if (t->state == CLOSED)
+        state |= t->error ? POLL_ERROR | POLL_HANGUP : POLL_HANGUP;
+    else if ((t->state == ESTABLISHED || t->state == CLOSE_WAIT) && !s->write_closed
+             && !t->fin_wanted && t->send_count < BUFFER_SIZE)
+        state |= POLL_WRITE;
+    return state;
+}
+
 int64_t tcp_write(struct socket *s, const void *buffer, uint64_t length)
 {
     struct tcp *t = s->tcp;

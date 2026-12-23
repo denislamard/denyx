@@ -79,6 +79,19 @@ int wifi_join_test(void);
 
 // ── La carte (net/wifi.c) ──
 // Ce qu'un pilote donne au reste du noyau, une fois sa carte démarrée
+// ── wifi_data.c : les trames de données ──
+#define WIFI_DATA_HEADER 32             // l'en-tête Wi-Fi et l'enrobage, devant le paquet
+// Range une trame Ethernet de `length` octets dans une trame Wi-Fi vers la borne.
+// `out` a de la place pour length + 18 octets. `protect` : la carte la chiffrera.
+// Renvoie la taille de la trame Wi-Fi.
+uint32_t wifi_data_wrap(uint8_t *out, const uint8_t *ethernet, uint32_t length,
+                        const uint8_t bssid[6], int protect);
+// L'inverse, pour une trame de données reçue de la borne `bssid`, déjà déchiffrée.
+// Renvoie la taille de la trame Ethernet, ou 0 si elle n'est pas pour nous.
+uint32_t wifi_data_unwrap(uint8_t *out, uint32_t room, const uint8_t *frame, uint32_t size,
+                          const uint8_t station[6], const uint8_t bssid[6]);
+int wifi_data_test(void);
+
 struct wifi_device {
     char driver[8];
     uint8_t mac[6];
@@ -93,6 +106,14 @@ struct wifi_device {
     const char *(*join)(void *card, const struct wifi_network *n, const uint8_t *more,
                         uint32_t more_size, uint16_t *number);
     void (*leave)(void *card);
+    // Les données passent au débit le plus lent (1) ou au choix de la carte (0) ;
+    // peut manquer
+    void (*set_slow)(void *card, int slow);
+    // L'échange des clés. send_key_message : envoie un message à la borne.
+    // set_keys : donne les clés à la carte ; avec la clé de nos trames, le réseau
+    // peut passer. Renvoient 0, ou ce qui ne va pas.
+    const char *(*send_key_message)(void *card, const uint8_t *message, uint32_t size);
+    const char *(*set_keys)(void *card, const struct wifi_keys *keys);
     // Remplit les compteurs de struct wifi_info ; peut manquer
     void (*counts)(void *card, struct wifi_info *info);
 };
@@ -100,6 +121,7 @@ struct wifi_device {
 // Appelées par le pilote : un message de l'échange des clés (EAPOL, sans son
 // enrobage) est arrivé de la borne ; la borne nous a renvoyés (`code` : pourquoi)
 void wifi_key_frame(const uint8_t *message, uint32_t size);
+#define WIFI_LEFT_CARD 0xFFFF           // pas la borne : c'est la carte qui ne répond plus
 void wifi_left(uint16_t code);
 
 // Une seule carte Wi-Fi par PC : la première qui s'annonce
@@ -107,7 +129,9 @@ void wifi_register(const struct wifi_device *device);
 
 // L'appel système SYS_WIFI. `data` est déjà une copie dans le noyau : une
 // struct wifi_info pour WIFI_GET, `number` struct wifi_network pour WIFI_NETWORKS,
-// une struct wifi_connect pour WIFI_CONNECT.
+// une struct wifi_connect pour WIFI_CONNECT, un tampon de WIFI_KEY_MESSAGE_MAX
+// octets pour WIFI_RECEIVE et WIFI_SEND (`number` : le délai ou la taille), une
+// struct wifi_keys pour WIFI_SET_KEYS.
 int64_t wifi_call(int action, uint64_t number, void *data);
 
 // Pour make test-wifi-command : une fausse carte, dont la recherche « entend » les

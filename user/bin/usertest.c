@@ -455,7 +455,7 @@ static void fuzz(void)                      // des demandes au hasard
                                        SYS_SIGNAL_RETURN, SYS_SIGNAL_BLOCK, SYS_ALARM,
                                        21, 86, 90, 92, 95, 102, 105, 106, 115, 116,
                                        41, 42, 43, 44, 45, 48, 49, 50, 51, 52, 54, SYS_NETWORK, SYS_CLOCK,
-                                       SYS_CONSOLE_IMAGE };
+                                       SYS_CONSOLE_IMAGE, SYS_CONSOLE_CAPTURE };
         int number = numbers[(uint64_t)a[3] % (sizeof(numbers) / sizeof(numbers[0]))];
         syscall6(number, a[0], a[1], a[2], a[3] % 64, a[1] % 8, 0);
     }
@@ -1256,6 +1256,69 @@ static void test_rights(void)
     CHECK(umask(022) == 022);
 }
 
+// ── La capture d'écran ──
+static void capture_as_other(void)
+{
+    int width, height;
+    become_other();
+    // Sa console, oui ; celle d'un autre, non
+    CHECK(console_capture(0, 0, 0, &width, &height) == 0);
+    CHECK(console_capture(1, 0, 0, &width, &height) == 0);
+    CHECK(FAILS_WITH(console_capture(2, 0, 0, &width, &height), EPERM));
+}
+
+// Une image posée à l'écran doit se retrouver dans la capture, au pixel près, et rien de
+// faux ne doit atteindre le noyau
+static void test_capture(void)
+{
+    static uint32_t image[SMALL * SMALL];
+    int width = 0, height = 0, columns, rows, cell_width, cell_height;
+    if (console_cell_size(1, &cell_width, &cell_height) < 0) {      // pas d'écran
+        CHECK(FAILS_WITH(console_capture(0, 0, 0, &width, &height), ENODEV));
+        return;
+    }
+    CHECK(console_capture(0, 0, 0, &width, &height) == 0 && console_size(1, &columns, &rows) == 0);
+    CHECK(width >= columns * cell_width && height >= rows * cell_height && width >= SMALL);
+    size_t size = (size_t)width * (size_t)height * 4;
+    uint32_t *pixels = malloc(size);
+    CHECK(pixels != 0);
+
+    // Une console qui n'existe pas, une mémoire trop petite, absente, ou qui s'arrête
+    // avant la fin
+    CHECK(FAILS_WITH(console_capture(7, pixels, size, &width, &height), EINVAL)
+          && FAILS_WITH(console_capture(-1, pixels, size, &width, &height), EINVAL));
+    CHECK(FAILS_WITH(console_capture(0, pixels, size - 1, &width, &height), EINVAL)
+          && FAILS_WITH(console_capture(0, pixels, 1, &width, &height), EINVAL));
+    char *end = sbrk(0);
+    long bad[] = { 0, 1, (long)KERNEL_ADDRESS, -1, (long)0x8000000000000000ul,
+                   0x00007FFFFFFFF000, (long)0xFFFF800000000000ul, (long)(end - PAGE) };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        CHECK(FAILS_WITH(console_capture(0, (void *)bad[i], size, &width, &height), EFAULT));
+
+    // Sur le second écran : l'image en haut à gauche, le curseur plus bas pour qu'il ne
+    // soit pas dessiné dessus
+    for (int p = 0; p < SMALL * SMALL; p++)
+        image[p] = (uint32_t)p * 0x010305 & 0xFFFFFF;
+    printf("\033[?1049h\033[H");
+    CHECK(console_image(1, image, SMALL, SMALL) == 0);
+    printf("\033[%d;1H", rows);
+    memset(pixels, 0x55, size);
+    CHECK(console_capture(0, pixels, size, &width, &height) == 0);
+    int different = 0;
+    for (int y = 0; y < SMALL; y++)
+        for (int x = 0; x < SMALL; x++)
+            different += (pixels[y * width + x] & 0xFFFFFF) != image[y * SMALL + x];
+    CHECK(different == 0);
+    // À côté de l'image, le fond noir
+    CHECK((pixels[SMALL * width + width - 1] & 0xFFFFFF) == 0);
+    // Une autre console : root en a le droit
+    CHECK(console_capture(6, pixels, size, &width, &height) == 0);
+    printf("\033[?1049l");
+    fflush(stdout);
+    free(pixels);
+    CHECK(in_child(capture_as_other) == 0);
+}
+
 static void random_calls_as_other(void)
 {
     become_other();
@@ -1312,6 +1375,7 @@ int main(int argc, char **argv)
         test_handlers();         step_done("signal handlers, alarm");
         test_consoles();         step_done("consoles");
         test_images();           step_done("images in the console");
+        test_capture();          step_done("screen capture");
         test_malloc();           step_done("malloc");
         test_mmap();             step_done("mmap, copy on write");
         test_rights();           step_done("users and rights");

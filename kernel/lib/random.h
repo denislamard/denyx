@@ -7,5 +7,8 @@
 
 void random_init(void);
 void random_fill(void *buffer, size_t size);
+// À chaque interruption : l'instant où elle arrive ajoute du hasard. `what` : ce qu'on
+// sait d'elle (son numéro, ce qu'elle a interrompu). Peut être appelée de partout.
+void random_event(uint64_t what);
 
 #endif

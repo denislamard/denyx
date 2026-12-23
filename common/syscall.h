@@ -13,6 +13,7 @@
 // Les numéros de Linux, quand la demande est la même que chez lui
 enum {
     SYS_READ = 0, SYS_WRITE = 1, SYS_CLOSE = 3, SYS_SEEK = 8,
+    SYS_POLL = 7,                   // tableau de struct poll_entry, leur nombre, millisecondes
     SYS_OPEN = 2,                   // chemin, OPEN_..., droits s'il le crée (0644...)
     SYS_FILE_INFO = 5,              // fichier ouvert, struct file_info
     SYS_MMAP = 9, SYS_MPROTECT = 10, SYS_MUNMAP = 11, SYS_MSYNC = 26,       // voir MAP_...
@@ -63,6 +64,8 @@ enum {
                                     //     pixels, largeur, hauteur ; voir plus bas
     SYS_WIFI,                       // WIFI_..., nombre, struct wifi_info ou liste de
                                     //     struct wifi_network
+    SYS_CONSOLE_CAPTURE,            // une capture d'écran : console de 1 à 6 (0 = la
+                                    //     mienne), pixels, taille ; voir plus bas
 };
 
 // ── Les fichiers ──
@@ -76,6 +79,26 @@ enum {
 };
 
 enum { SEEK_FROM_START = 0, SEEK_FROM_HERE = 1, SEEK_FROM_END = 2 };
+
+// SYS_POLL attend plusieurs fichiers ouverts à la fois, par exemple le clavier et une
+// socket : il revient dès que l'un d'eux a ce qu'on lui demande, et dit lesquels.
+// Millisecondes : 0 = ne pas attendre, négatif = sans limite. Renvoie combien d'entrées
+// ont un résultat, 0 si rien n'est venu à temps. Les valeurs sont celles de Linux.
+enum {
+    POLL_READ = 1,                  // lire ne ferait pas attendre (ou donnerait la fin)
+    POLL_WRITE = 4,                 // écrire non plus
+    // Ceux-ci sont toujours signalés, sans avoir à les demander
+    POLL_ERROR = 8,                 // la connexion s'est mal finie
+    POLL_HANGUP = 16,               // l'autre bout est fermé
+    POLL_INVALID = 32,              // ce numéro n'est pas un fichier ouvert
+};
+// La console : POLL_READ dit qu'une touche a été tapée, à prendre avec SYS_READ_KEY.
+// SYS_READ, lui, attendrait encore la fin de la ligne.
+struct poll_entry {
+    int32_t fd;                     // négatif : entrée ignorée
+    int16_t events;                 // ce qu'on attend : POLL_READ, POLL_WRITE
+    int16_t result;                 // ce qui est vrai, rempli par le noyau
+};
 
 #define NAME_SIZE 256               // nom d'un fichier, 0 final compris
 #define PATH_SIZE 512               // un chemin entier
@@ -190,6 +213,13 @@ enum { CONSOLE_SIZE_TEXT = 0, CONSOLE_SIZE_CELL = 1 };
 // faire la place avant (des lignes vides) et de la réduire. Le noyau garde une copie
 // des pixels ; quand il y a trop d'images, les plus anciennes s'effacent.
 
+// SYS_CONSOLE_CAPTURE copie ce que montre une console, ou ce qu'elle montrerait si elle
+// était affichée : tout l'écran, texte, images et curseur. Les pixels sont rangés comme
+// ceux de SYS_CONSOLE_IMAGE. Le 3e argument est la taille de la mémoire offerte, en
+// octets : 4 × largeur × hauteur au moins, ou 0 pour seulement demander la taille de
+// l'écran. Renvoie largeur + 65536 × hauteur, en pixels. Une autre console que la
+// sienne : root seulement, on y lirait ce que fait quelqu'un d'autre.
+
 // ── L'alimentation ──
 // De grands nombres, pour qu'un appel raté n'éteigne pas le PC par hasard
 enum { POWER_OFF = 0x4F464621, POWER_REBOOT = 0x52455321 };
@@ -267,6 +297,33 @@ enum {
     WIFI_CONNECT = 3,               // struct wifi_connect : s'associer à une borne de la
                                     //     dernière recherche (root)
     WIFI_DISCONNECT = 4,            // la quitter (root)
+    // L'échange des clés, que fait la commande wifi (root) :
+    WIFI_RECEIVE = 5,               // millisecondes, tampon de WIFI_KEY_MESSAGE_MAX octets :
+                                    //     le prochain message de clé de la borne ; renvoie
+                                    //     sa taille, 0 si rien n'est venu à temps
+    WIFI_SEND = 6,                  // taille, message : en envoyer un à la borne
+    WIFI_SET_KEYS = 7,              // struct wifi_keys : donner les clés à la carte ; avec
+                                    //     la clé de nos trames, wlan0 a du réseau
+    WIFI_SLOW = 8,                  // 1 : émettre les données au débit le plus lent, le
+                                    //     plus sûr ; 0 : au choix de la carte
+    // Pour make test-wifi-command, avec la fausse carte seulement : le programme de
+    // test y joue la borne
+    WIFI_TEST_GIVE = 100,           // taille, message : « la borne » envoie un message de clé
+    WIFI_TEST_TAKE = 101,           // tampon : le dernier message de clé émis ; sa taille
+    WIFI_TEST_KEYS = 102,           // struct wifi_keys : les clés que la carte a reçues
+};
+
+#define WIFI_KEY_MESSAGE_MAX 512
+
+// Ce que la carte est en train de faire (struct wifi_info)
+enum { WIFI_IDLE, WIFI_SEARCHING, WIFI_JOINING };
+
+struct wifi_keys {
+    uint8_t pairwise[16];           // la clé de nos trames avec la borne
+    uint8_t group[16];              // celle des trames que la borne envoie à tout le monde
+    uint8_t set_pairwise, set_group;    // lesquelles donner
+    uint8_t group_index;            // le numéro de la clé de groupe, de 1 à 3
+    uint8_t reserved;
 };
 
 #define WIFI_SSID_MAX       32
@@ -294,16 +351,25 @@ struct wifi_info {
     char driver[8];                 // « mt7902 »
     uint8_t mac[6];                 // l'adresse matérielle de la carte
     uint8_t associated;             // 1 : une borne nous a acceptés (pas encore de clés)
-    uint8_t reserved;
+    uint8_t connected;              // 1 : et la carte a les clés
     struct wifi_network network;    // cette borne
-    uint8_t reserved2;
+    uint8_t slow;                   // 1 : les données partent au débit le plus lent
     uint16_t number;                // notre numéro chez elle
+    uint8_t activity;               // WIFI_IDLE... : ce que la carte fait en ce moment
+    uint8_t reserved[3];
     // La dernière association, réussie ou non, en chiffres
     uint32_t frames_sent;           // trames données à la carte
     uint32_t send_reports;          // comptes rendus d'émission reçus de la carte
     uint32_t send_errors;           // bit 0 : une trame n'a pas été acquittée par la borne
     uint32_t frames_heard;          // trames entendues de la borne
     uint32_t key_messages;          // messages de l'échange des clés reçus d'elle
+    uint32_t frames_decrypted;      // trames chiffrées de la borne que la carte a su lire
+    uint32_t frames_unreadable;     // et celles qu'elle n'a pas su lire
+    // Les données, une fois connecté (wlan0)
+    uint32_t data_sent;             // trames du réseau émises
+    uint32_t data_received;         // trames de la borne montées dans le réseau
+    uint32_t send_dropped;          // émissions abandonnées, la carte n'en voulant plus
+    uint32_t buffers_reclaimed;     // tampons d'émission que la carte n'a jamais rendus
     char problem[64];               // pourquoi la dernière recherche ou association a
                                     //     échoué, ou pourquoi la borne nous a renvoyés
 };

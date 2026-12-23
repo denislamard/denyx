@@ -349,3 +349,14 @@ int console_image(int fd, const void *pixels, int width, int height)
     libc_flush_all();                   // après le texte qui attend, et là où il mène
     return (int)libc_result(syscall6(SYS_CONSOLE_IMAGE, fd, (long)pixels, width, height, 0, 0));
 }
+
+int console_capture(int number, void *pixels, size_t size, int *width, int *height)
+{
+    libc_flush_all();                   // le texte qui attend doit être sur l'image
+    long screen = CALL(SYS_CONSOLE_CAPTURE, number, pixels, size);
+    if (screen < 0)
+        return -1;
+    *width = (int)(screen & 0xFFFF);
+    *height = (int)(screen >> 16);
+    return 0;
+}

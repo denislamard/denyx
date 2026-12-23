@@ -30,7 +30,8 @@ int console_current(void);
 void console_set_color(enum color c);       // pour cette console
 
 // Affiche un octet d'un texte en UTF-8. \n va au début de la ligne suivante, \r
-// au début de la ligne, et \b recule d'un caractère sans l'effacer.
+// au début de la ligne, et \b recule d'un caractère sans l'effacer. \t va à la
+// prochaine colonne multiple de 8, sans rien effacer non plus.
 // Les programmes qui gèrent l'écran envoient des « séquences ANSI », celles de tous
 // les terminaux. ESC vaut \033, et n vaut 1 s'il manque :
 //   ESC[nA  ESC[nB   monte, descend          ESC[nC  ESC[nD   à droite, à gauche
@@ -45,6 +46,32 @@ void console_set_color(enum color c);       // pour cette console
 //   ESC[?25h  ESC[?25l       montre, cache le curseur
 //   ESC[?1049h  ESC[?1049l   un second écran, vide, pour less ou edit ; puis le
 //                            premier revient tel qu'il était
+//
+// Les programmes d'autres machines, vus à travers ssh (vim, less, top, nano...),
+// en demandent davantage. Ils prennent la console pour un « xterm », le terminal le
+// plus répandu, dont voici ce qu'elle comprend en plus :
+//   ESC[h;br         seules les lignes h à b défilent (la ligne d'état de vim reste en
+//                    bas) ; ESC[r : de nouveau tout l'écran
+//   ESC[nL  ESC[nM   insère, supprime n lignes ici ; le bas de cette zone suit
+//   ESC[nS  ESC[nT   fait défiler la zone de n lignes vers le haut, vers le bas
+//   ESC D   ESC M  ESC E     une ligne plus bas, plus haut (la zone défile au bord), ou
+//                            au début de la ligne suivante
+//   ESC[n@  ESC[nP  ESC[nX   insère, supprime, efface n cases dans la ligne
+//   ESC[4h  ESC[4l   écrire pousse la fin de la ligne, ou la remplace
+//   ESC[?7l ESC[?7h  au bord droit, rester sur la dernière colonne, ou passer à la ligne
+//   ESC[nE  ESC[nF   n lignes plus bas, plus haut, en début de ligne
+//   ESC[nI  ESC[nZ   n tabulations en avant, en arrière
+//   ESC[nb           répète n fois le dernier caractère
+//   ESC 7   ESC 8    retient la place du curseur, ses couleurs et son style ; y revient
+//   ESC ( 0  ESC ( B les lettres de « ` » à « ~ » deviennent des morceaux de cadre
+//                    (lqqk donne ┌──┐), ou redeviennent des lettres
+//   ESC[38;5;nm  ESC[38;2;r;v;bm  (48 pour le fond)  une couleur parmi 256, ou
+//                    quelconque : la plus proche des 16 que nous avons
+//   ESC[!p           défait tous ces réglages, sans toucher à ce qui est affiché ;
+//                    ESC c efface aussi l'écran
+//   ESC ] ... suivi de la sonnerie (\a) ou de ESC \    un titre de fenêtre : lu, pas affiché
+// Les autres séquences d'un xterm (la souris, le clignotement, les questions posées au
+// terminal...) sont lues jusqu'au bout et laissées sans effet.
 void console_putc(int console, char c);
 void console_draw(void);
 
@@ -74,5 +101,16 @@ int console_put_image(int console, uint32_t *pixels, uint32_t width, uint32_t he
 // console, ou sinon la plus ancienne, dont les cases sont alors effacées. Renvoie 0
 // quand il y a la place : à appeler jusque-là.
 uint32_t *console_retire_image(uint64_t pixels);
+
+// ── La capture d'écran ──
+// La taille de l'écran en pixels ; 0 sans écran
+void console_screen_size(uint32_t *width, uint32_t *height);
+// Dessine dans `pixels` ce que cette console montre, ou montrerait si elle était celle
+// qui est affichée : le texte, les images et le curseur, au pixel près. Rien n'est relu
+// de l'écran, ce qui serait lent : tout est redessiné à partir des cases. `pixels` a la
+// taille de l'écran, 4 octets par pixel dans l'ordre rouge, vert, bleu, puis un octet
+// libre, ligne après ligne en partant du haut. Renvoie 0, ou ERROR_NO_DEVICE s'il n'y a
+// pas d'écran ou si cette console n'a jamais reçu de mémoire.
+int console_capture(int console, uint32_t *pixels);
 
 #endif

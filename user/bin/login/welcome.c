@@ -125,6 +125,20 @@ static void show_disk(void)
 }
 
 
+// Une carte Wi-Fi sans réseau : elle est peut-être en train de se connecter
+// (wifi auto, au démarrage), ce qui prend quelques secondes
+static void show_wifi(const struct wifi_info *card)
+{
+    if (card->associated)
+        printf(YELLOW "connecting to %s..." NORMAL "\n", card->network.ssid);
+    else if (card->activity == WIFI_JOINING)
+        printf(YELLOW "connecting..." NORMAL "\n");
+    else if (card->activity == WIFI_SEARCHING)
+        printf(YELLOW "searching for networks..." NORMAL "\n");
+    else
+        printf(GRAY "Wi-Fi, not connected" NORMAL " (wifi scan, sudo wifi connect)\n");
+}
+
 static void show_network(void)
 {
     struct interface_info info;
@@ -137,7 +151,10 @@ static void show_network(void)
         // Les adresses de struct interface_info sont dans l'ordre du réseau, comme
         // s_addr : inet_ntoa les écrit telles quelles
         struct in_addr a = { info.address };
-        if (!info.link)
+        struct wifi_info card;
+        if (!info.link && !strncmp(info.name, "wlan", 4) && wifi(WIFI_GET, 0, &card) == 1)
+            show_wifi(&card);
+        else if (!info.link)
             printf(GRAY "no cable or no link" NORMAL "\n");
         else if (!info.address)
             printf(YELLOW "waiting for an address" NORMAL "\n");

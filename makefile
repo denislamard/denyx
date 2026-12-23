@@ -24,6 +24,7 @@
 #   make test-user   éprouve les processus et les appels système
 #   make test-libc   vérifie la libc : printf, strtol, qsort, FILE, le temps...
 #   make test-img    affiche des images et retrouve leurs pixels dans l'écran de QEMU
+#   make test-screenshot  fait une capture d'écran et la compare à l'écran de QEMU
 #   make test-tcc    compile des programmes dans denyx avec tcc, et tcc lui-même
 #   make test-network   éprouve le réseau (DHCP, ping, UDP, TCP) avec la carte igb
 #   make test-usb-network  une carte réseau USB (ECM, comme un adaptateur vers Ethernet)
@@ -34,9 +35,14 @@
 #   make test-wifi-scan        la liste des réseaux Wi-Fi, avec de fausses annonces
 #   make test-wifi-command     la commande wifi, avec une fausse carte
 #   make test-wpa              WPA2 : les clés et l'échange des quatre messages, sans carte
+#   make test-ssh       poll, puis le client ssh contre un serveur de test (qemu/ssh_server.py)
+#   make test-ssh-keys  une session ssh tapée au clavier, avec un écran plein comme celui de vim
 #   make sdk         prépare build/sdk/ : denyx-cc, pour compiler sur ce PC avec clang
 #   make image       fabrique build/denyx.img, l'image pour clé USB
-#   make usb DEV=/dev/sdX   écrit cette image sur une clé USB (efface la clé)
+#   make usb DEV=/dev/sdX   écrit cette image sur une clé USB (efface la clé), avec en
+#                    plus les fichiers privés de local/ (voir usbkey/add_local.py)
+#   make wifi-key    retient le réseau Wi-Fi de la maison dans local/etc/wifi.conf :
+#                    denyx s'y connectera tout seul avec les prochaines clés USB
 #   make clean       efface build/
 #   make V=1         montre les commandes complètes (avec toutes les cibles)
 #
@@ -75,15 +81,25 @@ image: $(MODULES)
 TESTS = test test-memory test-smp test-sched test-keyboard test-usb-keyboard \
         test-usb-hotplug test-no-keyboard test-files test-shell test-shell-language \
         test-edit test-jobs test-login test-sudo test-init test-user test-libc test-tcc \
-        test-usb-disk test-usb-late test-no-root test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-img test-consoles \
-        test-network test-usb-network test-usb-network-rndis test-usb-network-hub test-wifi-firmware test-mt7902-firmware test-wifi-scan test-wifi-command test-wpa test-crash
+        test-usb-disk test-usb-late test-no-root test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-img test-screenshot test-consoles \
+        test-network test-usb-network test-usb-network-rndis test-usb-network-hub test-wifi-firmware test-mt7902-firmware test-wifi-scan test-wifi-command test-wpa test-ssh test-ssh-keys test-crash
 run $(TESTS): image
 	@$(MAKE) -C qemu $@
 
 # Sans DEV, affiche les disques USB branchés. Les vérifications sont dans le
 # script. Pas de « sudo make » : le script demande sudo juste pour écrire.
+#
+# La clé reçoit l'image, plus ce que ce PC garde pour lui dans local/ (hors du
+# dépôt) : build/denyx-usb.img. L'image des tests, elle, n'en contient rien.
+LOCAL   = local
+USB_IMG = $(BUILD)/denyx-usb.img
 usb: image
-	@usbkey/write_usb.sh $(IMG) '$(DEV)'
+	@python3 usbkey/add_local.py $(IMG) $(USB_IMG) $(LOCAL)
+	@usbkey/write_usb.sh $(USB_IMG) '$(DEV)'
+
+# Le mot de passe se tape ici, sur ce PC, une fois pour toutes
+wifi-key:
+	@python3 usbkey/wifi_key.py $(LOCAL)/etc/wifi.conf
 
 clean:
 	$(call say,CLEAN,$(BUILD))
@@ -91,4 +107,4 @@ clean:
 
 # .PHONY : ce sont des noms de commandes, pas des fichiers. Indispensable ici,
 # car « boot », « kernel » et « user » sont aussi des dossiers qui existent.
-.PHONY: all $(MODULES) image usb run $(TESTS) clean
+.PHONY: all $(MODULES) image usb wifi-key run $(TESTS) clean

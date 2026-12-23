@@ -211,6 +211,7 @@ test-wifi-scan:
 # La commande wifi et son appel système, avec une fausse carte Wi-Fi dans le noyau
 test-wifi-command: WIFITEST = 1
 test-wifi-command: PROGRAM = /bin/wifitest
+test-wifi-command: TIMEOUT = 120
 test-wifi-command: MESSAGE = wifi command test passed
 test-wifi-command:
 	$(run_test)
@@ -326,6 +327,32 @@ test-img:
 	    || { echo "TEST FAILED ($@: julia.jpg was not shown, see $$run_dir/serial.log)"; exit 1; }; \
 	python3 find_colors.py $$run_dir/screen.ppm > /dev/null \
 	    || { echo "TEST FAILED ($@, see $$run_dir/screen.ppm)"; exit 1; }
+
+# screenshot : des caractères de toutes les couleurs et la mire colors.png à l'écran,
+# puis « screenshot -d 6 /home/s.png ». Pendant les 6 secondes d'attente, l'écran ne
+# bouge plus : on en demande une copie à QEMU. Linux relit ensuite le PNG sur la
+# partition, et compare_screen.py vérifie que les deux images sont les mêmes au pixel
+# près.
+# DIRTY : le noyau dessine la capture dans une mémoire qu'il vient de demander.
+test-screenshot: DIRTY = 1
+test-screenshot: KEYS = c q t spc shift-dot e t c shift-dot c h q r q c t e r s ret + \
+                 i semicolon g spc shift-dot u s r shift-dot s h q r e shift-dot \
+                 p i c t u r e s shift-dot c o l o r s shift-comma p n g ret + + \
+                 s c r e e n s h o t spc 6 d spc shift-6 spc \
+                 shift-dot h o semicolon e shift-dot s shift-comma p n g ret + + \
+                 screen:$$run_dir/screen.ppm + + + + e c h o spc o k ret
+test-screenshot: DISK = $(COPY_DISK)
+test-screenshot: COPY = $(BUILD)/qemu/$@
+test-screenshot: TIMEOUT = 90
+test-screenshot: MESSAGE = ^ok
+test-screenshot:
+	$(copy_image)
+	$(run_test)
+	$(check_copy)
+	@run_dir=$$(ls -td $(BUILD)/qemu/$@.*/ | head -n 1); \
+	debugfs -R "dump /home/s.png $$run_dir/s.png" $(COPY).part > /dev/null 2>&1; \
+	python3 compare_screen.py $$run_dir/s.png $$run_dir/screen.ppm > /dev/null \
+	    || { echo "TEST FAILED ($@, see $$run_dir/s.png and screen.ppm)"; exit 1; }
 
 # top, Ctrl+Z, fg, quitter : l'écran du shell doit revenir et répondre
 test-top: KEYS = t o p ret + ctrl-w + f g ret + a e c h o spc o k ret
@@ -503,6 +530,72 @@ test-network: MESSAGE = network test passed
 test-network:
 	$(run_test)
 
+# ssh : poll, puis le client contre un serveur de test, ssh_server.py. QEMU le fait
+# répondre sur 10.0.2.100, avec un port par réglage : des clés d'hôte, des chiffrements
+# et des façons d'entrer différents, et des serveurs fautifs que ssh doit refuser (voir
+# sshtest.c). Le serveur fabrique ses clés d'hôte au premier essai, dans build/qemu :
+# elles ne servent qu'à ces tests et ne sont jamais dans le projet. Le port 2205 a les
+# siennes, pour jouer le serveur dont la clé a changé.
+ssh_port = guestfwd=tcp:10.0.2.100:$(1)-cmd:python3 ssh_server.py --state $(BUILD)/qemu/$(2) $(3)
+SSH_SERVERS = $(call ssh_port,22,ssh)$(comma)$\
+    $(call ssh_port,2201,ssh,--host-key rsa --cipher aes256-ctr --mac hmac-sha2-256 \
+                             --auth keyboard-interactive --banner)$(comma)$\
+    $(call ssh_port,2202,ssh,--host-key ecdsa --kex ecdh-sha2-nistp256 --cipher aes128-ctr \
+                             --mac hmac-sha2-512-etm@openssh.com --no-strict)$(comma)$\
+    $(call ssh_port,2203,ssh,--bad-signature)$(comma)$\
+    $(call ssh_port,2204,ssh,--ignore-first)$(comma)$\
+    $(call ssh_port,2205,ssh-other)
+test-ssh test-ssh-keys: NETWORK = -netdev "user,id=n0,$(SSH_SERVERS)" -device igb,netdev=n0
+test-ssh: PROGRAM = /bin/sshtest
+test-ssh: TIMEOUT = 240
+test-ssh: MESSAGE = ssh test passed
+test-ssh:
+	$(run_test)
+
+# Une session ssh tapée au clavier, sur le même serveur de test : « ssh test@10.0.2.100 »,
+# « yes », le mot de passe, puis dans son faux shell : tty, keys (il montre les octets
+# reçus pour chaque touche : flèches, Début, Fin, Suppr, pages, Retour arrière, Tab,
+# Ctrl+C), draw (un écran plein, avec les séquences qu'envoient vim et less : zone qui
+# défile, lignes insérées, cadres...), drawn (le même écran décrit simplement : les deux
+# images, demandées à QEMU, doivent être identiques), et Ctrl+D pour sortir. Une seconde
+# session, sans question cette fois puisque la clé du serveur est connue, est coupée par
+# « ~. » en début de ligne. De retour dans denyx, le shell doit répondre. Le mot de passe, lui, ne
+# doit jamais avoir été affiché. Dans le journal, les lignes venues du serveur sont
+# séparées par « \r ESC D » : c'est ainsi que ssh les donne à la console.
+test-ssh-keys: KEYS = s s h spc t e s t alt_r-0 shift-1 shift-0 shift-comma shift-0 shift-comma \
+                      shift-2 shift-comma shift-1 shift-0 shift-0 ret + + + \
+                      y e s ret + + n o t 6 q 6 s e c r e t ret + + \
+                      t t y ret + k e y s ret + up + down + right + left + home + end + \
+                      delete + pgup + pgdn + backspace + tab + ctrl-c + a + \
+                      d r q z ret + + screen:$$run_dir/draw.ppm x + \
+                      d r q z n ret + + screen:$$run_dir/drawn.ppm x + \
+                      x x backspace backspace ctrl-d + + \
+                      s s h spc t e s t alt_r-0 shift-1 shift-0 shift-comma shift-0 shift-comma \
+                      shift-2 shift-comma shift-1 shift-0 shift-0 ret + + + \
+                      n o t 6 q 6 s e c r e t ret + + e c h o ret + alt_r-2 shift-comma + + \
+                      e c h o spc b q c k ret
+test-ssh-keys: TIMEOUT = 90
+test-ssh-keys: MESSAGE = ^back
+test-ssh-keys:
+	$(run_test)
+	@log=$$(ls -td $(BUILD)/qemu/$@.*/ | head -n 1)serial.log; \
+	for text in "Continue connecting \(yes/no\)\? yes" "test@10.0.2.100's password: " \
+	    "terminal xterm, [0-9]+ columns, [0-9]+ rows" \
+	    "D1b 5b 41\r" "D1b 5b 42\r" "D1b 5b 43\r" "D1b 5b 44\r" "D1b 5b 48\r" "D1b 5b 46\r" \
+	    "D1b 5b 33 7e\r" "D1b 5b 35 7e\r" "D1b 5b 36 7e\r" "D7f\r" "D09\r" "D03\r" "logout" \
+	    "Connection to 10.0.2.100 closed"; do \
+	    grep -a -q -P "$$text" $$log || { echo "TEST FAILED ($@: $$text, see $$log)"; exit 1; }; \
+	done; \
+	if grep -a -q "not-a-secret" $$log; then \
+	    echo "TEST FAILED ($@: the password was shown, see $$log)"; exit 1; fi; \
+	[ $$(grep -a -c "Connection to 10.0.2.100 closed" $$log) = 2 ] \
+	    || { echo "TEST FAILED ($@: two sessions should have ended, see $$log)"; exit 1; }; \
+	[ $$(grep -a -c "Continue connecting" $$log) = 1 ] \
+	    || { echo "TEST FAILED ($@: the host key was asked about twice, see $$log)"; exit 1; }; \
+	run_dir=$$(dirname $$log); \
+	cmp -s $$run_dir/draw.ppm $$run_dir/drawn.ppm \
+	    || { echo "TEST FAILED ($@: draw.ppm and drawn.ppm differ in $$run_dir)"; exit 1; }
+
 # Une carte réseau USB, sans autre carte, puis débranchée : ping doit marcher, puis le
 # noyau dire qu'elle est partie. Celle de QEMU a deux configurations : RNDIS (un téléphone
 # qui partage sa connexion) et ECM (un adaptateur USB vers Ethernet). Le noyau préfère
@@ -534,5 +627,5 @@ $(USB_NETWORK_TESTS):
 .PHONY: run test test-memory test-smp test-sched test-keyboard \
         test-usb-keyboard test-usb-hotplug test-no-keyboard test-files test-shell \
         test-shell-language test-edit test-jobs test-sudo test-init test-user test-libc test-tcc test-usb-disk test-usb-late test-no-root \
-        test-login test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-consoles \
-        test-network $(USB_NETWORK_TESTS) test-wifi-firmware test-mt7902-firmware test-wifi-scan test-wifi-command test-wpa test-crash $(CRASH_TESTS)
+        test-login test-ext2 test-poweroff test-reboot test-edit-file test-less test-top test-consoles test-screenshot \
+        test-network test-ssh test-ssh-keys $(USB_NETWORK_TESTS) test-wifi-firmware test-mt7902-firmware test-wifi-scan test-wifi-command test-wpa test-crash $(CRASH_TESTS)

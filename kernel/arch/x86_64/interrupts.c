@@ -8,6 +8,7 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/user_mode.h"
 #include "lib/kprintf.h"
+#include "lib/random.h"
 #include "proc/process.h"
 #include "sched/scheduler.h"
 
@@ -65,6 +66,9 @@ void interrupt_dispatch(struct interrupt_frame *f)
     int from_program = (f->cs & 3) && !grave;
     if (from_program)
         user_mode_protect();
+    // L'instant d'une interruption ne se devine pas : du hasard pour les clés
+    if (f->vector >= EXCEPTIONS)
+        random_event(f->vector ^ f->rip << 8);
 
     if (handlers[f->vector])
         handlers[f->vector](f);

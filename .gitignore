@@ -28,6 +28,10 @@ __pycache__/
 *.py[cod]
 .venv/
 
+# Ce que ce PC garde pour lui et que make usb copie sur la clé : la clé du Wi-Fi
+# de la maison (make wifi-key)
+/local/
+
 # Secrets
 .env
 *.pem
